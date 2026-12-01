@@ -25,16 +25,14 @@ jobs:
         run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
       - name: 赋予 gradlew 执行权限
-        working-directory: ./android
         run: chmod +x gradlew
 
       - name: 构建 Release APK
-        working-directory: ./android
         run: ./gradlew assembleRelease --no-daemon
 
       - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:
           name: 小滴答-APK
-          path: android/app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/*.apk
           retention-days: 30
