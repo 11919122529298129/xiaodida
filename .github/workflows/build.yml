@@ -31,12 +31,12 @@ jobs:
       - name: 赋予 gradlew 执行权限
         run: chmod +x gradlew
 
-      - name: 构建 Release APK
-        run: ./gradlew assembleRelease --no-daemon
+      - name: 构建 Debug APK（已用调试证书签名，可直接安装）
+        run: ./gradlew assembleDebug --no-daemon
 
       - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:
           name: 小滴答-APK
-          path: app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
