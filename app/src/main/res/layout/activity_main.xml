@@ -93,18 +93,26 @@
             android:paddingEnd="14dp" />
     </LinearLayout>
 
-    <!-- 筛选栏：全部 / 高优先级 / 各清单（动态添加） -->
+    <!-- 筛选栏：全部 / 高优先级 / 各清单（动态添加，可左右滑） -->
     <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:scrollbars="none"
-        android:paddingBottom="10dp">
+        android:scrollbars="horizontal"
+        android:paddingBottom="4dp">
         <LinearLayout
             android:id="@+id/filterBar"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:orientation="horizontal" />
     </HorizontalScrollView>
+    <TextView
+        android:id="@+id/filterHint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text=""
+        android:textSize="11sp"
+        android:textColor="#9AA3B2"
+        android:paddingBottom="8dp" />
 
     <!-- 添加框 -->
     <LinearLayout

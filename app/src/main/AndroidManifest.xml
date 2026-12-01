@@ -11,7 +11,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:label="小滴答"
         android:supportsRtl="true"
         android:theme="@style/Theme.XiaoDiDa"
@@ -28,14 +28,24 @@
             </intent-filter>
         </activity>
 
+        <!-- 开机重建提醒：系统广播，必须导出 -->
         <receiver
-            android:name=".ReminderReceiver"
+            android:name=".BootReceiver"
             android:exported="true"
-            android:enabled="true">
+            android:enabled="true"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="com.xiaodida.app.REMIND" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- 内部提醒广播：不导出，外部 App 无法伪造完成/假通知；闹钟走显式 PendingIntent 不受影响 -->
+        <receiver
+            android:name=".ReminderReceiver"
+            android:exported="false"
+            android:enabled="true" />
     </application>
 </manifest>

@@ -27,6 +27,7 @@ class ReminderReceiver : BroadcastReceiver() {
         const val ACTION_REMIND = "com.xiaodida.app.REMIND"
         const val ACTION_SNOOZE = "com.xiaodida.app.SNOOZE"
         const val ACTION_DONE = "com.xiaodida.app.DONE_REMIND"
+        const val ACTION_DATA_CHANGED = "com.xiaodida.app.DATA_CHANGED"
         const val EXTRA_ID = "taskId"
         const val EXTRA_TITLE = "taskTitle"
         const val EXTRA_TIME = "taskTime"
@@ -71,7 +72,7 @@ class ReminderReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED -> { ReminderScheduler.rescheduleAll(context); return }
+            Intent.ACTION_BOOT_COMPLETED -> { ReminderScheduler.rescheduleAll(context); return }   // 兼容旧路径
             ACTION_SNOOZE -> { handleSnooze(context, intent); return }
             ACTION_DONE -> { handleDone(context, intent); return }
             ACTION_REMIND -> showNotification(context, intent)
@@ -122,6 +123,17 @@ class ReminderReceiver : BroadcastReceiver() {
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         try { nm.notify(taskId.hashCode(), builder.build()) } catch (e: Exception) {}
+        // 标记已提醒，避免重启/重调度时重复弹同一个通知
+        try {
+            val data = readData(context)
+            val arr = data.optJSONArray("tasks") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val t = arr.optJSONObject(i) ?: continue
+                if (t.optString("id") == taskId) { t.put("notified", true); break }
+            }
+            writeData(context, data)
+            context.sendBroadcast(Intent(ACTION_DATA_CHANGED).setPackage(context.packageName))
+        } catch (e: Exception) {}
     }
 
     /** 贪睡：10 分钟后重新调度同一提醒 */
@@ -139,15 +151,26 @@ class ReminderReceiver : BroadcastReceiver() {
             putExtra(EXTRA_SNOOZE_COUNT, count)
         }
         val pi = PendingIntent.getBroadcast(context, taskId.hashCode(), next, piFlags())
-        val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
         val trigger = System.currentTimeMillis() + 10 * 60 * 1000L
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
-                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, trigger, pi)
-            else am.setExact(android.app.AlarmManager.RTC_WAKEUP, trigger, pi)
-        } catch (e: Exception) {
-            try { am.set(android.app.AlarmManager.RTC_WAKEUP, trigger, pi) } catch (ignored: Exception) {}
+        ReminderScheduler.arm(context, trigger, pi)
+    }
+
+    /** 开机后补发"错过的提醒"通知 */
+    fun notifyMissed(context: Context, title: String, whenText: String, taskId: String) {
+        createChannel(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("focusTaskId", taskId)
         }
+        val pi = PendingIntent.getActivity(context, taskId.hashCode(), openIntent, piFlags())
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val n = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("⏰ 错过的提醒：$title")
+            .setContentText("原定 $whenText，还没做吗？")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true).setContentIntent(pi).build()
+        try { nm.notify((taskId + "missed").hashCode(), n) } catch (e: Exception) {}
     }
 
     /** 重复任务下一次日期（与 App 内 nextOccurrence 一致） */
@@ -176,6 +199,12 @@ class ReminderReceiver : BroadcastReceiver() {
         for (i in 0 until arr.length()) {
             val t = arr.optJSONObject(i) ?: continue
             if (t.optString("id") == taskId) {
+                // 已完成的陈旧通知重复点击：只取消闹钟/隐藏通知，绝不重复生成下一次
+                if (t.optBoolean("done", false)) {
+                    cancelAllAlarms(context, taskId)
+                    try { (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(taskId.hashCode()) } catch (e: Exception) {}
+                    return
+                }
                 t.put("done", true)
                 t.put("updatedAt", now)
                 t.put("completedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date()))
@@ -221,14 +250,20 @@ class ReminderReceiver : BroadcastReceiver() {
             }
         }
         writeData(context, data)
-        // 取消该任务所有相关闹钟：普通/贪睡/完成三个 requestCode 都要取消
+        // 通知运行中的 Activity：立即重载磁盘 + 推送同步，避免前台内存旧数据覆盖 & done 不同步
+        try { context.sendBroadcast(Intent(ACTION_DATA_CHANGED).setPackage(context.packageName)) } catch (e: Exception) {}
+        cancelAllAlarms(context, taskId)
+        try { (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(taskId.hashCode()) } catch (e: Exception) {}
+    }
+
+    /** 取消某任务的所有相关闹钟（普通/贪睡/完成三个 requestCode） */
+    private fun cancelAllAlarms(context: Context, taskId: String) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
         for (suffix in listOf("", "snooze", "done")) {
             val cancelIntent = Intent(context, ReminderReceiver::class.java).apply { action = ACTION_REMIND }
             val pi = PendingIntent.getBroadcast(context, (taskId + suffix).hashCode(), cancelIntent, piFlags())
             try { am.cancel(pi) } catch (e: Exception) {}
         }
-        try { (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(taskId.hashCode()) } catch (e: Exception) {}
     }
 
     /** 从 Receiver 给任务调度提醒（复用与 MainActivity 一致的规则） */
@@ -249,11 +284,6 @@ class ReminderReceiver : BroadcastReceiver() {
             putExtra(EXTRA_TIME, time)
         }
         val pi = PendingIntent.getBroadcast(context, id.hashCode(), intent, piFlags())
-        val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
-                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
-            else am.setExact(android.app.AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
-        } catch (e: Exception) {}
+        ReminderScheduler.arm(context, cal.timeInMillis, pi)   // 统一调度，含权限降级
     }
 }

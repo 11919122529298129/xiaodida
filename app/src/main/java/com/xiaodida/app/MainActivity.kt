@@ -50,9 +50,17 @@ class MainActivity : AppCompatActivity() {
 
     private var socket: Socket? = null
     private var writer: DataOutputStream? = null
-    private var connected = false
+    @Volatile private var connected = false
     private var lastSyncTime: String = ""
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val writeLock = Any()      // 保证整帧写入原子，防并发写破坏帧边界
+    private var pushJob: Job? = null   // push 合批，防连续操作并发写
+    private val dataChangedReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            // 通知里点了完成 → 磁盘已改，立即重载内存 + 推送，避免前台旧数据覆盖
+            if (!dataCorrupted) { loadLocal(); refreshView(); pushSnapshot() }
+        }
+    }
 
     /** 统一刷新首页状态栏（已连接/未连接/最近同步时间） */
     private fun refreshStatusText() {
@@ -130,6 +138,15 @@ class MainActivity : AppCompatActivity() {
             loadLocal()
             refreshView()
         }
+        try {
+            registerReceiver(dataChangedReceiver,
+                android.content.IntentFilter("com.xiaodida.app.DATA_CHANGED"))
+        } catch (e: Exception) {}
+    }
+
+    override fun onPause() {
+        try { unregisterReceiver(dataChangedReceiver) } catch (e: Exception) {}
+        super.onPause()
     }
 
     private fun requestNotifyPermissionIfNeeded() {
@@ -154,7 +171,8 @@ class MainActivity : AppCompatActivity() {
 
     /** 通知权限被拒时，首页常驻红色横幅，点击跳系统设置 */
     private fun checkNotifyBanner() {
-        val root = findViewById<LinearLayout>(R.id.filterBar)?.parent as? LinearLayout ?: return
+        // statusText 直接挂在根 LinearLayout 下，用它的父容器（filterBar 的父是 HorizontalScrollView，之前的强转永远失败）
+        val root = findViewById<TextView>(R.id.statusText)?.parent as? LinearLayout ?: return
         val old = findViewById<TextView>(R.id.notifyBanner)
         val denied = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -211,7 +229,7 @@ class MainActivity : AppCompatActivity() {
         var remind: Int = 15, var priority: Int = 0, var listId: String = "inbox",
         var note: String = "", var repeat: String = "none",
         var completedAt: String = "", var notified: Boolean = false,
-        var updatedAt: Long = 0,
+        var createdAt: String = "", var updatedAt: Long = 0,
         val subtasks: MutableList<Sub> = mutableListOf()
     ) {
         data class Sub(val id: String, var title: String, var done: Boolean)
@@ -231,6 +249,7 @@ class MainActivity : AppCompatActivity() {
             repeat = t.optString("repeat", "none"),
             completedAt = t.optString("completedAt", ""),
             notified = t.optBoolean("notified", false),
+            createdAt = t.optString("createdAt", ""),
             updatedAt = t.optLong("updatedAt", 0)
         )
         val subs = t.optJSONArray("subtasks") ?: JSONArray()
@@ -248,7 +267,7 @@ class MainActivity : AppCompatActivity() {
         x.put("remind", t.remind); x.put("priority", t.priority); x.put("listId", t.listId)
         x.put("note", t.note); x.put("repeat", t.repeat)
         x.put("completedAt", t.completedAt); x.put("notified", t.notified)
-        x.put("updatedAt", t.updatedAt)
+        x.put("createdAt", t.createdAt); x.put("updatedAt", t.updatedAt)
         val sa = JSONArray()
         for (s in t.subtasks) {
             val y = JSONObject(); y.put("id", s.id); y.put("title", s.title); y.put("done", s.done)
@@ -259,6 +278,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var dataCorrupted = false   // 数据损坏时禁止覆盖原始数据
+
+    /** 数据损坏时拦截所有编辑入口，避免看得见存不上的僵尸状态 */
+    private fun dataGuard(): Boolean {
+        if (!dataCorrupted) return false
+        android.app.AlertDialog.Builder(this)
+            .setTitle(数据需要恢复)
+            .setMessage(本机数据读取失败，为防止覆盖原始副本，暂时不能修改任务。建议从备份导入或清除重建。)
+            .setPositiveButton(导入备份) { _, _ -> showBackupDialog() }
+            .setNegativeButton(取消, null).show()
+        return true
+    }
 
     private fun loadLocal() {
         val raw = prefs.getString("data", null) ?: return
@@ -296,13 +326,13 @@ class MainActivity : AppCompatActivity() {
             val d = JSONObject()
             for ((k, v) in deletions) d.put(k, v)
             o.put("deletions", d)
-            prefs.edit().putString("data", o.toString()).apply()
+            prefs.edit().putString("data", o.toString()).commit()   // 同步落盘，防进程被杀丢数据
         } catch (e: Exception) {
             Toast.makeText(this, "保存失败", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun uid() = "${System.currentTimeMillis()}_${(1000..9999).random()}"
+    private fun uid() = java.util.UUID.randomUUID().toString()   // 避免同毫秒批量生成 id 碰撞
 
     /** 按当前筛选条件重建 visibleTasks 并刷新界面 */
     private fun refreshView() {
@@ -365,6 +395,9 @@ class MainActivity : AppCompatActivity() {
             val name = l.optString("name", "")
             if (id.isNotEmpty()) entries.add(id to name)
         }
+        // 提示可左右滑，避免用户以为只有前两个筛选
+        findViewById<TextView>(R.id.filterHint)?.text =
+            if (entries.size > 2) "共 ${entries.size - 2} 个清单，可左右滑动查看 →" else ""
         for ((key, label) in entries) {
             val btn = Button(this).apply {
                 text = label
@@ -389,6 +422,21 @@ class MainActivity : AppCompatActivity() {
     data class Parsed(val title: String, val dueDate: String, val dueTime: String)
 
     private fun addTask() {
+        if (dataCorrupted) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("数据需要恢复")
+                .setMessage("本机数据读取失败，为防止覆盖原始副本，暂时不能新增任务。\n\n建议：从备份导入，或清除损坏数据后重新开始。原始副本已保留。")
+                .setPositiveButton("导入备份") { _, _ -> showBackupDialog() }
+                .setNeutralButton("清除重建") { _, _ ->
+                    prefs.edit().remove("data").apply()
+                    dataCorrupted = false
+                    tasks.clear(); deletions.clear()
+                    saveLocal(); refreshView()
+                    Toast.makeText(this, "已重建，可以正常使用了", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("取消", null).show()
+            return
+        }
         val raw = input.text.toString().trim()
         if (raw.isEmpty()) { Toast.makeText(this, "先写点什么吧", Toast.LENGTH_SHORT).show(); return }
         val p = parseQuick(raw)
@@ -507,6 +555,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleTask(id: String) {
+        if (dataGuard()) return
         val t = tasks.find { it.id == id } ?: return
         t.done = !t.done; t.updatedAt = System.currentTimeMillis()
         // 记录/清空完成时间（供"按时完成"统计）
@@ -518,9 +567,10 @@ class MainActivity : AppCompatActivity() {
             // 重复任务：生成下一次（保留标题/时间/提醒/优先级/清单/子任务重置）
             if (t.repeat != "none" && t.repeat.isNotEmpty()) {
                 val nextDate = nextOccurrence(t.dueDate, t.repeat)
-                val next = Task(uid(), t.title, false, nextDate, t.dueTime,
-                    t.remind, t.priority, t.listId, t.note, t.repeat, "", false,
-                    System.currentTimeMillis())
+                val next = Task(id = uid(), title = t.title, done = false,
+                    dueDate = nextDate, dueTime = t.dueTime, remind = t.remind,
+                    priority = t.priority, listId = t.listId, note = t.note, repeat = t.repeat,
+                    completedAt = "", notified = false, updatedAt = System.currentTimeMillis())
                 for (s in t.subtasks) next.subtasks.add(Task.Sub(uid(), s.title, false))
                 tasks.add(0, next)
                 scheduleReminder(next)
@@ -544,19 +594,44 @@ class MainActivity : AppCompatActivity() {
 
     /** 长按任务标题 → 编辑标题/日期/时间/提醒/优先级/重复/备注 */
     private fun showEditDialog(id: String) {
+        if (dataGuard()) return
         val t = tasks.find { it.id == id } ?: return
         val view = layoutInflater.inflate(R.layout.dialog_edit, null)
         val titleI = view.findViewById<EditText>(R.id.editTitle)
-        val dateI = view.findViewById<EditText>(R.id.editDate)
-        val timeI = view.findViewById<EditText>(R.id.editTime)
+        val dateI = view.findViewById<Button>(R.id.editDate)
+        val timeI = view.findViewById<Button>(R.id.editTime)
         val noteI = view.findViewById<EditText>(R.id.editNote)
         val remindS = view.findViewById<Spinner>(R.id.editRemind)
         val priS = view.findViewById<Spinner>(R.id.editPriority)
         val repS = view.findViewById<Spinner>(R.id.editRepeat)
         titleI.setText(t.title)
-        dateI.setText(t.dueDate)
-        timeI.setText(t.dueTime)
+        dateI.text = if (t.dueDate.isEmpty()) "点选日期" else t.dueDate
+        timeI.text = if (t.dueTime.isEmpty()) "点选时间" else t.dueTime
         noteI.setText(t.note)
+
+        // 日期点选（不用手输格式）
+        dateI.setOnClickListener {
+            val parts = dateI.text.toString().split("-")
+            val y = parts.getOrNull(0)?.toIntOrNull() ?: Calendar.getInstance().get(Calendar.YEAR)
+            val m = (parts.getOrNull(1)?.toIntOrNull() ?: (Calendar.getInstance().get(Calendar.MONTH) + 1)) - 1
+            val d = parts.getOrNull(2)?.toIntOrNull() ?: Calendar.getInstance().get(Calendar.DAY_OF_MONTH)
+            android.app.DatePickerDialog(this, { _, yy, mm, dd ->
+                dateI.text = "%04d-%02d-%02d".format(yy, mm + 1, dd)
+            }, y, m, d).show()
+        }
+        timeI.setOnClickListener {
+            val parts = timeI.text.toString().split(":")
+            val h = parts.getOrNull(0)?.toIntOrNull() ?: 9
+            val min = parts.getOrNull(1)?.toIntOrNull() ?: 0
+            android.app.TimePickerDialog(this, { _, hh, mm -> timeI.text = "%02d:%02d".format(hh, mm) }, h, min, true).show()
+        }
+        // 今天/明天/清除快捷
+        view.findViewById<Button>(R.id.quickToday).setOnClickListener {
+            dateI.text = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()) }
+        view.findViewById<Button>(R.id.quickTomorrow).setOnClickListener {
+            val c = Calendar.getInstance(); c.add(Calendar.DATE, 1)
+            dateI.text = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(c.time) }
+        view.findViewById<Button>(R.id.quickClearDate).setOnClickListener { dateI.text = "点选日期" }
 
         val remindValues = listOf(0, 5, 15, 30, 60, 1440)
         val priValues = listOf(0, 1, 3)
@@ -572,8 +647,10 @@ class MainActivity : AppCompatActivity() {
                 val newTitle = titleI.text.toString().trim()
                 if (newTitle.isEmpty()) { Toast.makeText(this, "标题不能为空", Toast.LENGTH_SHORT).show(); return@setPositiveButton }
                 t.title = newTitle
-                t.dueDate = dateI.text.toString().trim()
-                t.dueTime = timeI.text.toString().trim()
+                val dateStr = dateI.text.toString().trim()
+                val timeStr = timeI.text.toString().trim()
+                t.dueDate = if (dateStr == "点选日期") "" else dateStr
+                t.dueTime = if (timeStr == "点选时间") "" else timeStr
                 t.note = noteI.text.toString().trim()
                 t.remind = remindValues.getOrElse(remindS.selectedItemPosition) { 15 }
                 t.priority = priValues.getOrElse(priS.selectedItemPosition) { 0 }
@@ -589,6 +666,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteTask(id: String) {
+        if (dataGuard()) return
         tasks.removeAll { it.id == id }
         deletions[id] = System.currentTimeMillis()
         ReminderScheduler.cancel(this, id)
@@ -603,6 +681,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addSubtask(taskId: String, title: String) {
+        if (dataGuard()) return
         val t = tasks.find { it.id == taskId } ?: return
         t.subtasks.add(Task.Sub(uid(), title, false))
         t.updatedAt = System.currentTimeMillis()
@@ -780,6 +859,9 @@ class MainActivity : AppCompatActivity() {
     private fun doImport(data: JSONObject, merge: Boolean) {
         val arr = data.optJSONArray("tasks") ?: JSONArray()
         if (merge) {
+            // 先合并墓碑，否则备份里已删除的任务会"复活"
+            val dj = data.optJSONObject("deletions") ?: JSONObject()
+            for (k in dj.keys()) deletions[k] = maxOf(deletions[k] ?: 0, dj.getLong(k))
             val map = HashMap<String, Task>()
             for (t in tasks) map[t.id] = t
             for (i in 0 until arr.length()) {
@@ -788,9 +870,10 @@ class MainActivity : AppCompatActivity() {
                 val cur = map[incoming.id]
                 if (cur == null || incoming.updatedAt > cur.updatedAt) map[incoming.id] = incoming
             }
-            tasks.clear(); tasks.addAll(map.values.sortedByDescending { it.updatedAt })
-            val dj = data.optJSONObject("deletions") ?: JSONObject()
-            for (k in dj.keys()) deletions[k] = maxOf(deletions[k] ?: 0, dj.getLong(k))
+            // 按 updatedAt 过滤墓碑与本地时钟 tie-break，与 applySnapshot 一致
+            tasks.clear()
+            tasks.addAll(map.values.filter { (deletions[it.id] ?: 0) <= it.updatedAt }
+                .sortedByDescending { it.updatedAt })
         } else {
             tasks.clear()
             for (i in 0 until arr.length()) tasks.add(taskFromJson(arr.getJSONObject(i)))
@@ -889,12 +972,26 @@ class MainActivity : AppCompatActivity() {
             sendMsg(w, JSONObject().put("code", code).put("type", "hello"))
             val reply = recvMsg(r) ?: return false
             if (!reply.optBoolean("ok", false)) return false
+            s.soTimeout = 0   // 关键：握手用 3s 超时，握手成功后取消，避免长连接 3 秒假断连
             socket = s; writer = w; connected = true
             sendSnapshotNow(r)
             startReceiveLoop(r)
+            startHeartbeat()
             runOnUiThread { refreshStatusText() }
             true
         } catch (e: Exception) { false }
+    }
+
+    /** 心跳：每 20 秒 ping，桌面端 180s 超时下有充足余量，防静置假断连 */
+    private fun startHeartbeat() {
+        scope.launch(Dispatchers.IO) {
+            while (isActive && connected) {
+                delay(20_000)
+                if (!connected) break
+                try { sendMsg(writer ?: break, JSONObject().put("type", "ping")) }
+                catch (e: Exception) { break }
+            }
+        }
     }
 
     /** 启动时静默重连上次配对的电脑（同一 WiFi 下） */
@@ -908,6 +1005,21 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 if (ok) { refreshStatusText(); Toast.makeText(this@MainActivity, "已自动重连电脑", Toast.LENGTH_SHORT).show() }
                 else refreshStatusText()   // 失败静默退回"离线可用"，不弹窗打扰
+            }
+        }
+    }
+
+    /** 断线后带指数退避重连（1s→2s→4s→8s→16s，最多 5 次） */
+    private fun scheduleReconnect(attempt: Int) {
+        if (attempt >= 5 || connected) return
+        val ip = prefs.getString("peerIp", null) ?: return
+        val code = prefs.getString("peerCode", null) ?: return
+        scope.launch(Dispatchers.IO) {
+            delay(1000L * (1 shl attempt))   // 1,2,4,8,16 秒
+            if (connected) return@launch
+            val ok = try { withTimeout(7000) { connectTo(ip, code) } } catch (e: Exception) { false }
+            if (!ok) withContext(Dispatchers.Main) {
+                if (!connected) scheduleReconnect(attempt + 1)
             }
         }
     }
@@ -945,7 +1057,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendMsg(w: DataOutputStream, o: JSONObject) {
         val b = o.toString().toByteArray(Charsets.UTF_8)
-        w.writeInt(b.size); w.write(b); w.flush()
+        synchronized(writeLock) {   // 整帧写原子，防多协程并发写破坏长度前缀帧边界
+            w.writeInt(b.size); w.write(b); w.flush()
+        }
     }
     private fun recvMsg(r: DataInputStream): JSONObject? {
         return try {
@@ -973,7 +1087,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun pushSnapshot() {
         if (!connected) return
-        scope.launch(Dispatchers.IO) { sendSnapshotNow() }
+        pushJob?.cancel()   // 合批：连续操作只推最后一次全量快照，避免并发竞争
+        pushJob = scope.launch(Dispatchers.IO) {
+            delay(120)
+            if (connected) sendSnapshotNow()
+        }
     }
 
     private fun applySnapshot(snap: JSONObject) {
@@ -1002,9 +1120,11 @@ class MainActivity : AppCompatActivity() {
         templates = snap.optJSONArray("templates") ?: templates
         saveLocal()
         // 同步过来的新任务也要调度提醒
-        tasks.forEach { scheduleReminder(it) }
+        // 只调度未完成、有时间点、触发点在未来的任务，避免全量重调 AlarmManager
+        tasks.filter { !it.done && !it.notified && it.dueDate.isNotEmpty() && it.dueTime.isNotEmpty() }
+            .forEach { scheduleReminder(it) }
         lastSyncTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        runOnUiThread { refreshStatusText() }
+        refreshStatusText()
     }
 
     private fun startReceiveLoop(r: DataInputStream) {
@@ -1014,15 +1134,22 @@ class MainActivity : AppCompatActivity() {
                 when (msg.optString("type")) {
                     "sync" -> {
                         msg.optJSONObject("snap")?.let { snap ->
-                            applySnapshot(snap)
-                            withContext(Dispatchers.Main) { refreshView() }
+                            withContext(Dispatchers.Main) {
+                                applySnapshot(snap)   // 内存集合只在主线程改，防跨线程 ConcurrentModification
+                                refreshView()
+                            }
                         }
                     }
                     "pong" -> {}
                 }
             }
             connected = false
-            withContext(Dispatchers.Main) { refreshStatusText() }
+            try { socket?.close() } catch (e: Exception) {}   // 断线关闭 socket，防泄漏
+            withContext(Dispatchers.Main) {
+                refreshStatusText()
+                // 断线后带退避自动重连（最多 5 次，1s→2s→4s→8s→16s）
+                if (prefs.getString("peerIp", null) != null) scheduleReconnect(0)
+            }
         }
     }
 
@@ -1070,14 +1197,17 @@ class MainActivity : AppCompatActivity() {
             h.edit.setOnClickListener { onEdit(t.id) }
             h.meta.text = buildString {
                 if (t.dueDate.isNotEmpty()) {
-                    append("◷ ${t.dueDate}")
+                    append(t.dueDate)
                     if (t.dueTime.isNotEmpty()) append(" ${t.dueTime}")
                     append("  ")
                 }
-                if (t.priority >= 2) append(if (t.priority == 3) "⚑高  " else "⚑中  ")
-                if (t.repeat != "none" && t.repeat.isNotEmpty()) append("↻重复  ")
-                if (t.remind > 0 && t.dueTime.isNotEmpty()) append("⏰提前${t.remind}分  ")
-                if (t.subtasks.isNotEmpty()) append("☑ ${t.subtasks.count { it.done }}/${t.subtasks.size}")
+                if (t.priority >= 3) append("高优先  ") else if (t.priority == 2) append("中优先  ")
+                if (t.repeat != "none" && t.repeat.isNotEmpty()) {
+                    val repeatText = mapOf("daily" to "每天", "weekdays" to "工作日", "weekly" to "每周", "monthly" to "每月")[t.repeat] ?: "重复"
+                    append("$repeatText  ")
+                }
+                if (t.done) append("已完成  ")
+                if (t.subtasks.isNotEmpty()) append("子任务 ${t.subtasks.count { it.done }}/${t.subtasks.size}")
             }
             h.check.setOnCheckedChangeListener { _, _ -> onToggle(t) }
             h.del.setOnClickListener { onDelete(t.id) }
