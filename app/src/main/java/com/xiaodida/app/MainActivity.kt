@@ -454,7 +454,7 @@ class MainActivity : AppCompatActivity() {
         payload.put("templates", templates); payload.put("schemaVersion", 2)
         val d = JSONObject(); for ((k, v) in deletions) d.put(k, v); payload.put("deletions", d)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        cm.primaryClip = android.content.ClipData.newPlainText("小滴答备份", payload.toString())
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("小滴答备份", payload.toString()))
         Toast.makeText(this, "已复制备份到剪贴板（可粘贴保存）", Toast.LENGTH_LONG).show()
     }
 
