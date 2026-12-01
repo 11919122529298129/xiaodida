@@ -18,11 +18,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: 设置 Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: 安装构建依赖
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - name: 接受 SDK 许可并安装构建依赖
+        # ubuntu-latest 已预装 Android SDK，无需 setup-android action
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
       - name: 赋予 gradlew 执行权限
         run: chmod +x gradlew
