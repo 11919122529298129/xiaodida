@@ -17,7 +17,7 @@ object ReminderScheduler {
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("xiaodida", Context.MODE_PRIVATE)
 
-    private fun alarmManager(ctx: Context) = ctx.getSystemService(Context.AlarmManager) as AlarmManager
+    private fun alarmManager(ctx: Context) = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
     private fun piFlags() =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
