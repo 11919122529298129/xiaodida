@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -18,11 +20,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: 接受 SDK 许可并安装构建依赖
-        # ubuntu-latest 已预装 Android SDK，无需 setup-android action
+      - name: 安装构建依赖
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          echo "sdkmanager: $SDKMGR"
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0"
 
       - name: 赋予 gradlew 执行权限
         run: chmod +x gradlew
