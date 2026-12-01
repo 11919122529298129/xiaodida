@@ -149,28 +149,110 @@ class ReminderReceiver : BroadcastReceiver() {
         }
     }
 
-    /** 通知里点"完成"：直接改数据标记完成（App 未打开也能生效） */
+    /** 重复任务下一次日期（与 App 内 nextOccurrence 一致） */
+    private fun nextOccurrence(dateStr: String, repeat: String): String {
+        if (dateStr.isEmpty() || repeat == "none") return ""
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val cal = Calendar.getInstance()
+        try { cal.time = sdf.parse(dateStr) } catch (e: Exception) { return dateStr }
+        when (repeat) {
+            "daily" -> cal.add(Calendar.DATE, 1)
+            "weekdays" -> { do { cal.add(Calendar.DATE, 1) } while (cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY || cal.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY) }
+            "weekly" -> cal.add(Calendar.DATE, 7)
+            "monthly" -> cal.add(Calendar.MONTH, 1)
+            else -> return ""
+        }
+        return sdf.format(cal.time)
+    }
+
+    /** 通知里点"完成"：标记完成 + 生成重复下一次 + 取消所有闹钟（App 未打开也生效） */
     private fun handleDone(context: Context, intent: Intent) {
         val taskId = intent.getStringExtra(EXTRA_ID) ?: return
         val data = readData(context)
         val arr = data.optJSONArray("tasks") ?: return
-        var found = false
+        val now = System.currentTimeMillis()
+        var completed: JSONObject? = null
         for (i in 0 until arr.length()) {
             val t = arr.optJSONObject(i) ?: continue
             if (t.optString("id") == taskId) {
                 t.put("done", true)
-                t.put("updatedAt", System.currentTimeMillis())
+                t.put("updatedAt", now)
                 t.put("completedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date()))
-                found = true
+                completed = t
                 break
             }
         }
-        if (found) writeData(context, data)
-        // 取消后续闹钟
-        val cancelIntent = Intent(context, ReminderReceiver::class.java).apply { action = ACTION_REMIND }
-        val pi = PendingIntent.getBroadcast(context, taskId.hashCode(), cancelIntent, piFlags())
-        try { (context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager).cancel(pi) } catch (e: Exception) {}
-        // 隐藏通知
+        // 重复任务：生成下一次（与 App 内 toggleTask 一致，保证重复链不断）
+        if (completed != null) {
+            val repeat = completed.optString("repeat", "none")
+            if (repeat != "none" && repeat.isNotEmpty()) {
+                val nextDate = nextOccurrence(completed.optString("dueDate", ""), repeat)
+                if (nextDate.isNotEmpty()) {
+                    val next = JSONObject()
+                    next.put("id", "${now}_${(1000..9999).random()}")
+                    next.put("title", completed.optString("title", ""))
+                    next.put("done", false)
+                    next.put("dueDate", nextDate)
+                    next.put("dueTime", completed.optString("dueTime", ""))
+                    next.put("remind", completed.optInt("remind", 15))
+                    next.put("priority", completed.optInt("priority", 0))
+                    next.put("listId", completed.optString("listId", "inbox"))
+                    next.put("note", completed.optString("note", ""))
+                    next.put("repeat", repeat)
+                    next.put("completedAt", "")
+                    next.put("notified", false)
+                    next.put("updatedAt", now + 1)
+                    // 子任务重置未完成
+                    val nextSubs = JSONArray()
+                    val oldSubs = completed.optJSONArray("subtasks") ?: JSONArray()
+                    for (k in 0 until oldSubs.length()) {
+                        val s = oldSubs.optJSONObject(k) ?: continue
+                        val ns = JSONObject()
+                        ns.put("id", "${now}_${k}_${(1000..9999).random()}")
+                        ns.put("title", s.optString("title", ""))
+                        ns.put("done", false)
+                        nextSubs.put(ns)
+                    }
+                    next.put("subtasks", nextSubs)
+                    arr.put(next)
+                    scheduleFromReceiver(context, next)
+                }
+            }
+        }
+        writeData(context, data)
+        // 取消该任务所有相关闹钟：普通/贪睡/完成三个 requestCode 都要取消
+        val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+        for (suffix in listOf("", "snooze", "done")) {
+            val cancelIntent = Intent(context, ReminderReceiver::class.java).apply { action = ACTION_REMIND }
+            val pi = PendingIntent.getBroadcast(context, (taskId + suffix).hashCode(), cancelIntent, piFlags())
+            try { am.cancel(pi) } catch (e: Exception) {}
+        }
         try { (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(taskId.hashCode()) } catch (e: Exception) {}
+    }
+
+    /** 从 Receiver 给任务调度提醒（复用与 MainActivity 一致的规则） */
+    private fun scheduleFromReceiver(context: Context, task: JSONObject) {
+        val id = task.optString("id", "")
+        val date = task.optString("dueDate", "")
+        val time = task.optString("dueTime", "")
+        if (id.isEmpty() || date.isEmpty() || time.isEmpty() || task.optBoolean("done", false)) return
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        val cal = Calendar.getInstance()
+        try { cal.time = sdf.parse("$date $time") } catch (e: Exception) { return }
+        cal.add(Calendar.MINUTE, -task.optInt("remind", 15))
+        if (cal.timeInMillis <= System.currentTimeMillis()) return
+        val intent = Intent(context, ReminderReceiver::class.java).apply {
+            action = ACTION_REMIND
+            putExtra(EXTRA_ID, id)
+            putExtra(EXTRA_TITLE, task.optString("title", ""))
+            putExtra(EXTRA_TIME, time)
+        }
+        val pi = PendingIntent.getBroadcast(context, id.hashCode(), intent, piFlags())
+        val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+            else am.setExact(android.app.AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+        } catch (e: Exception) {}
     }
 }

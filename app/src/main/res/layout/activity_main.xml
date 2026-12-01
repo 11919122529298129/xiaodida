@@ -6,12 +6,13 @@
     android:background="#F5F7FB"
     android:padding="16dp">
 
+    <!-- 标题栏：只留标题 + 搜索图标 + 更多菜单 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingBottom="10dp">
+        android:paddingBottom="8dp">
         <TextView
             android:layout_width="0dp"
             android:layout_height="wrap_content"
@@ -21,41 +22,44 @@
             android:textStyle="bold"
             android:textColor="#1F2733" />
         <Button
-            android:id="@+id/templateBtn"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="模板"
-            android:textSize="11sp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp" />
+            android:id="@+id/searchToggleBtn"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:text="🔍"
+            android:textSize="16sp"
+            android:background="@null"
+            android:contentDescription="搜索" />
         <Button
-            android:id="@+id/backupBtn"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="备份"
-            android:textSize="11sp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp" />
-        <Button
-            android:id="@+id/pairBtn"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="配对"
-            android:textSize="11sp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp" />
+            android:id="@+id/moreBtn"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:text="⋯"
+            android:textSize="20sp"
+            android:background="@null"
+            android:contentDescription="更多功能" />
     </LinearLayout>
 
+    <!-- 搜索框：默认隐藏，点放大镜展开 -->
+    <EditText
+        android:id="@+id/searchInput"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="搜索任务（标题/备注）"
+        android:textSize="13sp"
+        android:background="#FFFFFF"
+        android:padding="10dp"
+        android:layout_marginBottom="8dp"
+        android:singleLine="true"
+        android:visibility="gone" />
+
+    <!-- 状态栏：离线也显示为正常态 -->
     <TextView
         android:id="@+id/statusText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="未连接 — 点右上角配对"
+        android:text="● 离线可用 · 数据只存本机（配对电脑可选）"
         android:textSize="12sp"
-        android:textColor="#7A8496"
+        android:textColor="#4B5566"
         android:paddingBottom="10dp" />
 
     <!-- 决策卡：现在最该做的一件事 -->
@@ -65,7 +69,7 @@
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:background="#EEF2FF"
-        android:padding="12dp"
+        android:padding="14dp"
         android:layout_marginBottom="10dp"
         android:gravity="center_vertical">
         <TextView
@@ -74,18 +78,19 @@
             android:layout_weight="1"
             android:id="@+id/nextText"
             android:text="现在最该做的：正在计算…"
-            android:textSize="13sp"
+            android:textSize="15sp"
+            android:textStyle="bold"
             android:textColor="#3559D6"
             android:maxLines="2" />
         <Button
             android:id="@+id/nextDoneBtn"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="44dp"
             android:text="完成"
-            android:textSize="11sp"
+            android:textSize="12sp"
             android:minWidth="0dp"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp" />
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp" />
     </LinearLayout>
 
     <!-- 筛选栏：全部 / 高优先级 / 各清单（动态添加） -->
@@ -101,17 +106,7 @@
             android:orientation="horizontal" />
     </HorizontalScrollView>
 
-    <EditText
-        android:id="@+id/searchInput"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:hint="🔍 搜索任务（标题/备注）"
-        android:textSize="13sp"
-        android:background="#FFFFFF"
-        android:padding="10dp"
-        android:layout_marginBottom="8dp"
-        android:singleLine="true" />
-
+    <!-- 添加框 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -123,7 +118,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:hint="添加任务，例如：明天下午3点交报告"
+            android:hint="想到就记，例如：明天下午3点交报告"
             android:textSize="14sp"
             android:padding="10dp"
             android:background="@null" />

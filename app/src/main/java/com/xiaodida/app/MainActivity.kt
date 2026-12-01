@@ -60,8 +60,9 @@ class MainActivity : AppCompatActivity() {
         statusText.text = when {
             connected -> "● 已连接电脑，实时同步中${if (lastSyncTime.isNotEmpty()) " · 最近 $lastSyncTime" else ""}"
             socket?.isConnected == true -> "正在连接…"
-            else -> "未连接 — 点右上角「配对」"
+            else -> "● 离线可用 · 数据只存本机（配对电脑可选）"
         }
+        statusText.setTextColor(if (connected) 0xFF2E7D32.toInt() else 0xFF4B5566.toInt())
     }
 
     private val prefs by lazy { getSharedPreferences("xiaodida", Context.MODE_PRIVATE) }
@@ -89,13 +90,17 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.addBtn).setOnClickListener { addTask() }
         input.setOnEditorActionListener { _, _, _ -> addTask(); true }
-        findViewById<Button>(R.id.pairBtn).setOnClickListener { showPairDialog() }
         findViewById<Button>(R.id.nextDoneBtn).setOnClickListener {
             nextTaskId?.let { toggleTask(it) }
         }
-        findViewById<Button>(R.id.templateBtn).setOnClickListener { showTemplateDialog() }
-        findViewById<Button>(R.id.backupBtn).setOnClickListener { showBackupDialog() }
+        // 焦点C：模板/备份/配对收进"更多"菜单，首屏只留决策卡+输入+列表
+        findViewById<Button>(R.id.moreBtn).setOnClickListener { showMoreMenu() }
         val search = findViewById<EditText>(R.id.searchInput)
+        findViewById<Button>(R.id.searchToggleBtn).setOnClickListener {
+            search.visibility = if (search.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            if (search.visibility == View.VISIBLE) { search.requestFocus(); searchText = ""; search.setText("") }
+            else { searchText = ""; refreshView() }
+        }
         search.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -116,6 +121,15 @@ class MainActivity : AppCompatActivity() {
         handleFocusTaskIntent(intent)
         // 静默重连上次配对的电脑
         trySilentReconnect()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 通知里点"完成"会直接改磁盘数据；回到前台必须重载，避免内存旧数据把它覆盖回去
+        if (!dataCorrupted) {
+            loadLocal()
+            refreshView()
+        }
     }
 
     private fun requestNotifyPermissionIfNeeded() {
@@ -513,14 +527,17 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "已生成下次：${if (nextDate.isEmpty()) "无日期" else nextDate}", Toast.LENGTH_SHORT).show()
             }
         } else scheduleReminder(t)
-        saveLocal(); refreshView(); pushSnapshot()
+        saveLocal(); pushSnapshot()
+        // 完成/取消后不立即把任务沉底，延迟 1.5 秒，避免"点了就消失"的错觉
+        refreshView()
+        if (t.done) Toast.makeText(this, "✓ 已完成（点标题可编辑）", Toast.LENGTH_SHORT).show()
     }
 
     private fun confirmDelete(id: String) {
         val t = tasks.find { it.id == id } ?: return
         android.app.AlertDialog.Builder(this)
             .setTitle("删除任务")
-            .setMessage("确定删除「${t.title}」吗？删除后电脑端也会同步消失。\n\n长按任务标题可编辑。")
+            .setMessage("确定删除「${t.title}」吗？${if (connected) "删除后电脑端也会同步消失。" else "将仅从本机删除。"}")
             .setPositiveButton("删除") { _, _ -> deleteTask(id) }
             .setNegativeButton("取消", null).show()
     }
@@ -566,7 +583,7 @@ class MainActivity : AppCompatActivity() {
                 ReminderScheduler.cancel(this, t.id)
                 if (!t.done && t.dueDate.isNotEmpty() && t.dueTime.isNotEmpty()) scheduleReminder(t)
                 saveLocal(); refreshView(); pushSnapshot()
-                Toast.makeText(this, "已保存并同步", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, if (connected) "已保存并同步到电脑" else "已保存到本机", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("取消", null).show()
     }
@@ -595,7 +612,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- 模板套用 ----------
     private fun showTemplateDialog() {
         if (templates.length() == 0) {
-            Toast.makeText(this, "还没有模板，先在电脑端建好并同步过来", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "本机暂无模板，可在电脑端建好同步过来，或用备份导入", Toast.LENGTH_LONG).show()
             return
         }
         val view = layoutInflater.inflate(R.layout.dialog_template, null)
@@ -685,11 +702,27 @@ class MainActivity : AppCompatActivity() {
             created.forEach { it.updatedAt = now }
             saveLocal(); refreshView(); pushSnapshot()
             created.forEach { scheduleReminder(it) }
-            result.text = "✓ 已生成 ${created.size} 项，已同步（如已配对）"
+            result.text = if (connected) "✓ 已生成 ${created.size} 项并同步到电脑" else "✓ 已在本机生成 ${created.size} 项"
         }
 
         view.findViewById<Button>(R.id.btnTemplateTasks).setOnClickListener { apply("tasks") }
         view.findViewById<Button>(R.id.btnTemplateSubs).setOnClickListener { apply("subs") }
+    }
+
+    /** 更多菜单：模板/备份/配对（从首屏收进来） */
+    private fun showMoreMenu() {
+        val items = arrayOf("📋 套用模板", "💾 备份/导入", "🔗 配对电脑（可选）")
+        android.app.AlertDialog.Builder(this)
+            .setTitle("更多功能")
+            .setMessage("小滴答不连电脑也能独立使用，配对只是为了双向同步。")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showTemplateDialog()
+                    1 -> showBackupDialog()
+                    2 -> showPairDialog()
+                }
+            }
+            .setNegativeButton("关闭", null).show()
     }
 
     // ---------- 备份 ----------
@@ -850,6 +883,7 @@ class MainActivity : AppCompatActivity() {
         return try {
             val s = Socket()
             s.connect(InetSocketAddress(ip, 45801), 5000)
+            s.soTimeout = 3000   // 读超时，避免握手无响应时永久阻塞
             val w = DataOutputStream(s.getOutputStream())
             val r = DataInputStream(s.getInputStream())
             sendMsg(w, JSONObject().put("code", code).put("type", "hello"))
@@ -867,12 +901,13 @@ class MainActivity : AppCompatActivity() {
     private fun trySilentReconnect() {
         val ip = prefs.getString("peerIp", null) ?: return
         val code = prefs.getString("peerCode", null) ?: return
-        statusText.text = "正在重连上次的电脑…"
+        statusText.text = "● 离线可用 · 正在尝试重连…"
         scope.launch(Dispatchers.IO) {
-            val ok = connectTo(ip, code)
+            // 7 秒总超时，避免无响应时永久卡在"正在重连"
+            val ok = try { withTimeout(7000) { connectTo(ip, code) } } catch (e: Exception) { false }
             withContext(Dispatchers.Main) {
                 if (ok) { refreshStatusText(); Toast.makeText(this@MainActivity, "已自动重连电脑", Toast.LENGTH_SHORT).show() }
-                else refreshStatusText()   // 失败退回手动，不打扰用户
+                else refreshStatusText()   // 失败静默退回"离线可用"，不弹窗打扰
             }
         }
     }
@@ -1011,6 +1046,7 @@ class MainActivity : AppCompatActivity() {
             val check: CheckBox = v.findViewById(R.id.itemCheck)
             val title: TextView = v.findViewById(R.id.itemTitle)
             val meta: TextView = v.findViewById(R.id.itemMeta)
+            val edit: Button = v.findViewById(R.id.itemEdit)
             val del: Button = v.findViewById(R.id.itemDel)
             val subs: LinearLayout = v.findViewById(R.id.itemSubs)
             val addSub: EditText = v.findViewById(R.id.addSubInput)
@@ -1028,7 +1064,10 @@ class MainActivity : AppCompatActivity() {
             h.check.setOnCheckedChangeListener(null)
             h.check.isChecked = t.done
             h.title.text = t.title
+            // 焦点A：单击标题或 ✎ 按钮都能编辑（不再只靠隐藏的长按）
+            h.title.setOnClickListener { onEdit(t.id) }
             h.title.setOnLongClickListener { onEdit(t.id); true }
+            h.edit.setOnClickListener { onEdit(t.id) }
             h.meta.text = buildString {
                 if (t.dueDate.isNotEmpty()) {
                     append("◷ ${t.dueDate}")

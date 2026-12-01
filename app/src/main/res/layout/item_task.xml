@@ -35,13 +35,23 @@
                 android:textColor="#7A8496" />
         </LinearLayout>
         <Button
-            android:id="@+id/itemDel"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="✕"
-            android:textSize="12sp"
+            android:id="@+id/itemEdit"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:text="✎"
+            android:textSize="18sp"
             android:background="@null"
-            android:textColor="#E5484D" />
+            android:textColor="#4772FA"
+            android:contentDescription="编辑任务" />
+        <Button
+            android:id="@+id/itemDel"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:text="✕"
+            android:textSize="16sp"
+            android:background="@null"
+            android:textColor="#E5484D"
+            android:contentDescription="删除任务" />
     </LinearLayout>
 
     <LinearLayout
