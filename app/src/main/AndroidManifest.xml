@@ -28,6 +28,19 @@
             </intent-filter>
         </activity>
 
+        <!-- 系统分享速记：微信/浏览器选中文字 → 分享 → 记到小滴答 -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:label="记到小滴答"
+            android:theme="@style/Theme.AppCompat.Dialog">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <!-- 开机重建提醒：系统广播，必须导出 -->
         <receiver
             android:name=".BootReceiver"
@@ -47,5 +60,18 @@
             android:name=".ReminderReceiver"
             android:exported="false"
             android:enabled="true" />
+
+        <!-- 桌面小组件「下一件事」：系统托管 AppWidget，无常驻前台 Service -->
+        <receiver
+            android:name=".TodoWidget"
+            android:exported="true"
+            android:label="下一件事">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info" />
+        </receiver>
     </application>
 </manifest>

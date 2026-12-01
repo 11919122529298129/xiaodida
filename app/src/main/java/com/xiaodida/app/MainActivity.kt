@@ -200,9 +200,37 @@ class MainActivity : AppCompatActivity() {
         root.addView(banner, idx.coerceAtMost(root.childCount))
     }
 
-    /** 从提醒通知点进来：定位到对应任务 */
+    /** 从提醒通知或小组件点进来：定位到对应任务；小组件"完成"按钮则直接勾选 */
     private fun handleFocusTaskIntent(i: Intent?) {
         val focusId = i?.getStringExtra("focusTaskId") ?: return
+        // 桌面小组件的一键完成：在后台数据层勾选，避免依赖 UI 是否已初始化
+        val completeId = i.getStringExtra(TodoWidget.EXTRA_COMPLETE_TASK_ID)
+        if (!completeId.isNullOrEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val raw = prefs.getString("data", null) ?: return@launch
+                    val o = JSONObject(raw)
+                    val arr = o.optJSONArray("tasks") ?: return@launch
+                    var changed = false
+                    for (k in 0 until arr.length()) {
+                        val t = arr.optJSONObject(k) ?: continue
+                        if (t.optString("id") == completeId && !t.optBoolean("done", false)) {
+                            t.put("done", true)
+                            t.put("updatedAt", System.currentTimeMillis())
+                            t.put("completedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date()))
+                            changed = true
+                            break
+                        }
+                    }
+                    if (changed) prefs.edit().putString("data", o.toString()).commit()
+                } catch (e: Exception) {}
+                withContext(Dispatchers.Main) {
+                    loadLocal(); refreshView(); pushSnapshot()
+                    TodoWidget.refreshWidget(this@MainActivity)
+                    Toast.makeText(this@MainActivity, "✓ 已完成", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
         filterKey = null
         searchText = ""
         findViewById<EditText>(R.id.searchInput)?.setText("")
@@ -353,6 +381,7 @@ class MainActivity : AppCompatActivity() {
         adapter.notifyDataSetChanged()
         renderFilterBar()
         renderNextCard()
+        TodoWidget.refreshWidget(this)   // 数据变更后主动刷新桌面小组件
     }
 
     /** 决策卡：按"有时间的排前、时间近的优先、同优先级高者靠前"挑一件 */
