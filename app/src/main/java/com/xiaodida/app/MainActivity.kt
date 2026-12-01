@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     // 筛选状态：null=全部, "high"=高优先级, 其他=listId
     private var filterKey: String? = null
+    private var searchText: String = ""
 
     private var socket: Socket? = null
     private var writer: DataOutputStream? = null
@@ -77,6 +78,15 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.pairBtn).setOnClickListener { showPairDialog() }
         findViewById<Button>(R.id.templateBtn).setOnClickListener { showTemplateDialog() }
         findViewById<Button>(R.id.backupBtn).setOnClickListener { showBackupDialog() }
+        val search = findViewById<EditText>(R.id.searchInput)
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                searchText = s?.toString()?.trim() ?: ""
+                refreshView()
+            }
+        })
 
         // 通知权限与渠道
         ReminderReceiver.createChannel(this)
@@ -197,10 +207,17 @@ class MainActivity : AppCompatActivity() {
     /** 按当前筛选条件重建 visibleTasks 并刷新界面 */
     private fun refreshView() {
         visibleTasks.clear()
-        val filtered = when {
+        var filtered = when {
             filterKey == null -> tasks
             filterKey == "high" -> tasks.filter { it.priority >= 3 && !it.done }
             else -> tasks.filter { it.listId == filterKey }
+        }
+        if (searchText.isNotEmpty()) {
+            val kw = searchText.lowercase()
+            filtered = filtered.filter {
+                it.title.lowercase().contains(kw) || it.note.lowercase().contains(kw) ||
+                    it.subtasks.any { s -> s.title.lowercase().contains(kw) }
+            }
         }
         visibleTasks.addAll(filtered.filter { !it.done } + filtered.filter { it.done })
         adapter.notifyDataSetChanged()
@@ -326,10 +343,39 @@ class MainActivity : AppCompatActivity() {
         ReminderScheduler.schedule(this, taskToJson(t))
     }
 
+    /** 重复任务下一次日期：与电脑端 nextOccurrence 一致 */
+    private fun nextOccurrence(dateStr: String, repeat: String): String {
+        if (dateStr.isEmpty()) return ""
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val cal = Calendar.getInstance()
+        try { cal.time = sdf.parse(dateStr) } catch (e: Exception) { return dateStr }
+        when (repeat) {
+            "daily" -> cal.add(Calendar.DATE, 1)
+            "weekdays" -> { do { cal.add(Calendar.DATE, 1) } while (cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY || cal.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY) }
+            "weekly" -> cal.add(Calendar.DATE, 7)
+            "monthly" -> cal.add(Calendar.MONTH, 1)
+            else -> return dateStr
+        }
+        return sdf.format(cal.time)
+    }
+
     private fun toggleTask(id: String) {
         val t = tasks.find { it.id == id } ?: return
         t.done = !t.done; t.updatedAt = System.currentTimeMillis()
-        if (t.done) ReminderScheduler.cancel(this, t.id) else scheduleReminder(t)
+        if (t.done) {
+            ReminderScheduler.cancel(this, t.id)
+            // 重复任务：生成下一次（保留标题/时间/提醒/优先级/清单/子任务重置）
+            if (t.repeat != "none" && t.repeat.isNotEmpty()) {
+                val nextDate = nextOccurrence(t.dueDate, t.repeat)
+                val next = Task(uid(), t.title, false, nextDate, t.dueTime,
+                    t.remind, t.priority, t.listId, t.note, t.repeat, "", false,
+                    System.currentTimeMillis())
+                for (s in t.subtasks) next.subtasks.add(Task.Sub(uid(), s.title, false))
+                tasks.add(0, next)
+                scheduleReminder(next)
+                Toast.makeText(this, "已生成下次：${if (nextDate.isEmpty()) "无日期" else nextDate}", Toast.LENGTH_SHORT).show()
+            }
+        } else scheduleReminder(t)
         saveLocal(); refreshView(); pushSnapshot()
     }
 
