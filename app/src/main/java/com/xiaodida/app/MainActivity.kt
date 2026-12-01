@@ -46,11 +46,23 @@ class MainActivity : AppCompatActivity() {
     // 筛选状态：null=全部, "high"=高优先级, 其他=listId
     private var filterKey: String? = null
     private var searchText: String = ""
+    private var nextTaskId: String? = null   // 决策卡推荐的"下一件事"
 
     private var socket: Socket? = null
     private var writer: DataOutputStream? = null
     private var connected = false
+    private var lastSyncTime: String = ""
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+    /** 统一刷新首页状态栏（已连接/未连接/最近同步时间） */
+    private fun refreshStatusText() {
+        if (!::statusText.isInitialized) return
+        statusText.text = when {
+            connected -> "● 已连接电脑，实时同步中${if (lastSyncTime.isNotEmpty()) " · 最近 $lastSyncTime" else ""}"
+            socket?.isConnected == true -> "正在连接…"
+            else -> "未连接 — 点右上角「配对」"
+        }
+    }
 
     private val prefs by lazy { getSharedPreferences("xiaodida", Context.MODE_PRIVATE) }
 
@@ -64,8 +76,9 @@ class MainActivity : AppCompatActivity() {
 
         adapter = TaskAdapter(visibleTasks,
             onToggle = { toggleTask(it.id) },
-            onDelete = { deleteTask(it.id) },
-            onAddSub = { taskId, title -> addSubtask(taskId, title) }
+            onDelete = { id -> confirmDelete(id) },
+            onAddSub = { taskId, title -> addSubtask(taskId, title) },
+            onSubToggle = { taskId -> onSubtaskChanged(taskId) }
         )
         recycler.layoutManager = LinearLayoutManager(this)
         recycler.adapter = adapter
@@ -76,6 +89,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.addBtn).setOnClickListener { addTask() }
         input.setOnEditorActionListener { _, _, _ -> addTask(); true }
         findViewById<Button>(R.id.pairBtn).setOnClickListener { showPairDialog() }
+        findViewById<Button>(R.id.nextDoneBtn).setOnClickListener {
+            nextTaskId?.let { toggleTask(it) }
+        }
         findViewById<Button>(R.id.templateBtn).setOnClickListener { showTemplateDialog() }
         findViewById<Button>(R.id.backupBtn).setOnClickListener { showBackupDialog() }
         val search = findViewById<EditText>(R.id.searchInput)
@@ -91,8 +107,12 @@ class MainActivity : AppCompatActivity() {
         // 通知权限与渠道
         ReminderReceiver.createChannel(this)
         requestNotifyPermissionIfNeeded()
+        refreshStatusText()
+        checkNotifyBanner()
         // 重建未完成提醒（应用重启后闹钟可能已失效）
         ReminderScheduler.rescheduleAll(this)
+        // 处理从通知点进来的任务定位
+        handleFocusTaskIntent(intent)
     }
 
     private fun requestNotifyPermissionIfNeeded() {
@@ -109,9 +129,61 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == 1001) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             Toast.makeText(this,
-                if (granted) "已开启提醒通知" else "未授权通知，到点提醒将无法显示（可在设置里开启）",
+                if (granted) "已开启提醒通知" else "未授权通知，到点提醒将无法显示",
                 Toast.LENGTH_LONG).show()
+            checkNotifyBanner()
         }
+    }
+
+    /** 通知权限被拒时，首页常驻红色横幅，点击跳系统设置 */
+    private fun checkNotifyBanner() {
+        val root = findViewById<LinearLayout>(R.id.filterBar)?.parent as? LinearLayout ?: return
+        val old = findViewById<TextView>(R.id.notifyBanner)
+        val denied = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        else false
+        if (!denied) { old?.let { root.removeView(it) }; return }
+        if (old != null) return
+        val banner = TextView(this).apply {
+            id = R.id.notifyBanner
+            text = "⚠ 提醒通知被关闭，到点不会响 — 点此开启"
+            setTextColor(0xFFB3261E.toInt())
+            textSize = 13f
+            setBackgroundColor(0xFFFDECEC.toInt())
+            setPadding(16, 14, 16, 14)
+            gravity = android.view.Gravity.CENTER
+            setOnClickListener {
+                try {
+                    val i = Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                    startActivity(i)
+                } catch (e: Exception) { Toast.makeText(this@MainActivity, "请到系统设置里开启通知", Toast.LENGTH_LONG).show() }
+            }
+        }
+        // 插到状态栏之后（索引：标题0/状态1/banner放2）
+        val idx = root.indexOfChild(findViewById(R.id.statusText)) + 1
+        root.addView(banner, idx.coerceAtMost(root.childCount))
+    }
+
+    /** 从提醒通知点进来：定位到对应任务 */
+    private fun handleFocusTaskIntent(i: Intent?) {
+        val focusId = i?.getStringExtra("focusTaskId") ?: return
+        filterKey = null
+        searchText = ""
+        findViewById<EditText>(R.id.searchInput)?.setText("")
+        refreshView()
+        val pos = visibleTasks.indexOfFirst { it.id == focusId }
+        if (pos >= 0) {
+            recycler.scrollToPosition(pos)
+            Toast.makeText(this, "已定位到：${visibleTasks[pos].title}", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "这条任务可能已完成或被删除", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onNewIntent(i: Intent?) {
+        super.onNewIntent(i)
+        handleFocusTaskIntent(i)
     }
 
     // ---------- 数据 ----------
@@ -169,9 +241,11 @@ class MainActivity : AppCompatActivity() {
         return x
     }
 
+    private var dataCorrupted = false   // 数据损坏时禁止覆盖原始数据
+
     private fun loadLocal() {
+        val raw = prefs.getString("data", null) ?: return
         try {
-            val raw = prefs.getString("data", null) ?: return
             val o = JSONObject(raw)
             tasks.clear()
             val arr = o.optJSONArray("tasks") ?: JSONArray()
@@ -182,11 +256,20 @@ class MainActivity : AppCompatActivity() {
             deletions.clear()
             for (k in dels.keys()) deletions[k] = dels.getLong(k)
         } catch (e: Exception) {
-            // 数据损坏时忽略，用空列表
+            // 数据损坏：保留原始副本、禁止写入覆盖，提示用户
+            dataCorrupted = true
+            try {
+                prefs.edit().putString("data_corrupt_${System.currentTimeMillis()}", raw).apply()
+            } catch (ignored: Exception) {}
+            Toast.makeText(this, "本地数据读取失败，已保留原始副本。请勿覆盖，可导出备份后联系处理。", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun saveLocal() {
+        if (dataCorrupted) {
+            Toast.makeText(this, "数据损坏保护中，未写入（原始副本已保留）", Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val o = JSONObject()
             val arr = JSONArray()
@@ -222,6 +305,34 @@ class MainActivity : AppCompatActivity() {
         visibleTasks.addAll(filtered.filter { !it.done } + filtered.filter { it.done })
         adapter.notifyDataSetChanged()
         renderFilterBar()
+        renderNextCard()
+    }
+
+    /** 决策卡：按"有时间的排前、时间近的优先、同优先级高者靠前"挑一件 */
+    private fun renderNextCard() {
+        val card = findViewById<LinearLayout>(R.id.nextCard) ?: return
+        val tv = findViewById<TextView>(R.id.nextText) ?: return
+        val candidates = tasks.filter { !it.done }
+        if (candidates.isEmpty()) {
+            nextTaskId = null
+            tv.text = "今天都做完啦，想到就记一句话"
+            card.visibility = View.VISIBLE
+            return
+        }
+        // 排序：有 dueDate+dueTime 的在前并按时间升序；同档按 priority 降序
+        val picked = candidates.sortedWith(compareBy<Task> {
+            if (it.dueDate.isEmpty()) "9999-12-31" else it.dueDate
+        }.thenBy {
+            if (it.dueTime.isEmpty()) "23:59" else it.dueTime
+        }.thenByDescending { it.priority }).first()
+        nextTaskId = picked.id
+        val whenText = when {
+            picked.dueDate.isEmpty() -> "随时"
+            picked.dueDate == SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()) -> "今天 ${picked.dueTime}".trim()
+            else -> "${picked.dueDate} ${picked.dueTime}".trim()
+        }
+        tv.text = "现在最该做的：${picked.title}（$whenText）"
+        card.visibility = View.VISIBLE
     }
 
     /** 渲染顶部筛选栏：全部 / 高优先级 / 各清单 */
@@ -265,12 +376,29 @@ class MainActivity : AppCompatActivity() {
         if (raw.isEmpty()) { Toast.makeText(this, "先写点什么吧", Toast.LENGTH_SHORT).show(); return }
         val p = parseQuick(raw)
         if (p.title.isEmpty()) { Toast.makeText(this, "没识别到任务内容", Toast.LENGTH_SHORT).show(); return }
-        val task = Task(uid(), p.title, false, p.dueDate, p.dueTime,
+        // 只写了时间没写日期 → 默认今天（若时间点已过则取明天），保证提醒不静默失效
+        var dueDate = p.dueDate
+        var hint = ""
+        if (dueDate.isEmpty() && p.dueTime.isNotEmpty()) {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+            val now = Calendar.getInstance()
+            val todayStr = sdf.format(now.time)
+            val parts = p.dueTime.split(":")
+            val tCal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, parts.getOrNull(0)?.toInt() ?: 0)
+                set(Calendar.MINUTE, parts.getOrNull(1)?.toInt() ?: 0)
+            }
+            if (tCal.timeInMillis <= now.timeInMillis) now.add(Calendar.DATE, 1)
+            dueDate = sdf.format(now.time)
+            hint = "已设为${if (dueDate == todayStr) "今天" else "明天"} ${p.dueTime}，会提醒你"
+        }
+        val task = Task(uid(), p.title, false, dueDate, p.dueTime,
             updatedAt = System.currentTimeMillis())
         tasks.add(0, task)
         input.setText("")
         saveLocal(); refreshView(); pushSnapshot()
         if (task.dueDate.isNotEmpty() && task.dueTime.isNotEmpty()) scheduleReminder(task)
+        if (hint.isNotEmpty()) Toast.makeText(this, hint, Toast.LENGTH_LONG).show()
     }
 
     /**
@@ -312,10 +440,11 @@ class MainActivity : AppCompatActivity() {
 
         // --- 时间点 ---
         var time = ""
-        // 上午/下午/晚上 + 数字[:点]分[半]，"半"并入正则一次性吞掉
-        Regex("(凌晨|早上|上午|中午|下午|晚上|夜里)\\s*(\\d{1,2})\\s*[:点时]\\s*(\\d{1,2})?\\s*分?\\s*半?").find(t)?.let { m ->
+        // 上午/下午/晚上 + 数字[:点]分[半]；"半"单独捕获，无显式分钟时折算成 30 分
+        Regex("(凌晨|早上|上午|中午|下午|晚上|夜里)\\s*(\\d{1,2})\\s*[:点时]\\s*(\\d{1,2})?\\s*分?\\s*(半)?").find(t)?.let { m ->
             var h = m.groupValues[2].toInt()
-            val min = m.groupValues[3].ifEmpty { "0" }.toInt()
+            val hasHalf = m.groupValues[4].isNotEmpty()
+            val min = if (m.groupValues[3].isNotEmpty()) m.groupValues[3].toInt() else if (hasHalf) 30 else 0
             val period = m.groupValues[1]
             if ((period == "下午" || period == "晚上" || period == "夜里") && h < 12) h += 12
             if (period == "中午" && h < 11) h += 12
@@ -323,11 +452,12 @@ class MainActivity : AppCompatActivity() {
             if (h in 0..23 && min in 0..59) time = "%02d:%02d".format(h, min)
             t = t.replace(m.value, " ")
         }
-        // 纯 24 小时制 15:00 / 15点 / 9点半
+        // 纯 24 小时制 15:00 / 15点 / 9点半（同样处理"半"=30分）
         if (time.isEmpty()) {
-            Regex("(\\d{1,2})\\s*[:点时]\\s*(\\d{1,2})?\\s*分?\\s*半?").find(t)?.let { m ->
+            Regex("(\\d{1,2})\\s*[:点时]\\s*(\\d{1,2})?\\s*分?\\s*(半)?").find(t)?.let { m ->
                 val h = m.groupValues[1].toInt()
-                val min = m.groupValues[2].ifEmpty { "0" }.toInt()
+                val hasHalf = m.groupValues[3].isNotEmpty()
+                val min = if (m.groupValues[2].isNotEmpty()) m.groupValues[2].toInt() else if (hasHalf) 30 else 0
                 if (h in 0..23 && min in 0..59) time = "%02d:%02d".format(h, min)
                 t = t.replace(m.value, " ")
             }
@@ -362,6 +492,10 @@ class MainActivity : AppCompatActivity() {
     private fun toggleTask(id: String) {
         val t = tasks.find { it.id == id } ?: return
         t.done = !t.done; t.updatedAt = System.currentTimeMillis()
+        // 记录/清空完成时间（供"按时完成"统计）
+        t.completedAt = if (t.done)
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault()).format(Date())
+        else ""
         if (t.done) {
             ReminderScheduler.cancel(this, t.id)
             // 重复任务：生成下一次（保留标题/时间/提醒/优先级/清单/子任务重置）
@@ -379,11 +513,27 @@ class MainActivity : AppCompatActivity() {
         saveLocal(); refreshView(); pushSnapshot()
     }
 
+    private fun confirmDelete(id: String) {
+        val t = tasks.find { it.id == id } ?: return
+        android.app.AlertDialog.Builder(this)
+            .setTitle("删除任务")
+            .setMessage("确定删除「${t.title}」吗？删除后电脑端也会同步消失。")
+            .setPositiveButton("删除") { _, _ -> deleteTask(id) }
+            .setNegativeButton("取消", null).show()
+    }
+
     private fun deleteTask(id: String) {
         tasks.removeAll { it.id == id }
         deletions[id] = System.currentTimeMillis()
         ReminderScheduler.cancel(this, id)
         saveLocal(); refreshView(); pushSnapshot()
+        Toast.makeText(this, "已删除", Toast.LENGTH_SHORT).show()
+    }
+
+    /** 子任务勾选变化后保存并同步（修复勾选不落地） */
+    private fun onSubtaskChanged(taskId: String) {
+        tasks.find { it.id == taskId }?.let { it.updatedAt = System.currentTimeMillis() }
+        saveLocal(); pushSnapshot()
     }
 
     private fun addSubtask(taskId: String, title: String) {
@@ -408,12 +558,14 @@ class MainActivity : AppCompatActivity() {
         val result = view.findViewById<TextView>(R.id.templateResult)
         dateInput.setText(SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()))
 
-        // 模板名列表
+        // 模板名列表（与有效模板一一对应，避免下拉位置错位）
         val names = mutableListOf<String>()
+        val validTemplates = mutableListOf<JSONObject>()
         for (i in 0 until templates.length()) {
             val tp = templates.optJSONObject(i) ?: continue
             val n = tp.optString("name", "未命名")
             names.add("$n（${tp.optJSONArray("items")?.length() ?: 0} 项）")
+            validTemplates.add(tp)
         }
         val adapterSpin = ArrayAdapter(this, android.R.layout.simple_spinner_item, names)
         adapterSpin.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -429,13 +581,25 @@ class MainActivity : AppCompatActivity() {
 
         fun apply(mode: String) {
             val pos = spinner.selectedItemPosition
-            if (pos < 0 || pos >= templates.length()) { Toast.makeText(this, "请选一个模板", Toast.LENGTH_SHORT).show(); return }
-            val tp = templates.optJSONObject(pos) ?: return
+            if (pos < 0 || pos >= validTemplates.size) { Toast.makeText(this, "请选一个模板", Toast.LENGTH_SHORT).show(); return }
+            val tp = validTemplates[pos]
             val items = tp.optJSONArray("items") ?: JSONArray()
             if (items.length() == 0) { Toast.makeText(this, "这个模板没有固定项", Toast.LENGTH_SHORT).show(); return }
             val project = projectInput.text.toString().trim()
             val baseDate = dateInput.text.toString().trim()
-            val listId = listInput.text.toString().trim().ifEmpty { "inbox" }
+            val listInputText = listInput.text.toString().trim()
+            // 清单名 → id 映射：用户填名字或 id 都行，匹配不上则归入 inbox 并提示
+            var listId = "inbox"
+            if (listInputText.isNotEmpty()) {
+                var matched = false
+                for (k in 0 until lists.length()) {
+                    val l = lists.optJSONObject(k) ?: continue
+                    if (l.optString("name") == listInputText || l.optString("id") == listInputText) {
+                        listId = l.optString("id"); matched = true; break
+                    }
+                }
+                if (!matched) Toast.makeText(this, "没找到清单「$listInputText」，已归入 inbox", Toast.LENGTH_SHORT).show()
+            }
             val prefix = if (project.isEmpty()) "" else "$project · "
             val now = System.currentTimeMillis()
             val created = mutableListOf<Task>()
@@ -551,6 +715,7 @@ class MainActivity : AppCompatActivity() {
             else "未连接 — 在电脑端程序里查看 6 位码"
             btnScan.isEnabled = !connected
             btnPair.isEnabled = !connected
+            refreshStatusText()   // 弹窗与首页状态同步
         }
         updateStatus()
 
@@ -559,7 +724,9 @@ class MainActivity : AppCompatActivity() {
             pairStatus.text = "正在搜索同一 WiFi 下的电脑…"
             scope.launch(Dispatchers.IO) {
                 try {
-                    val ds = DatagramSocket(45800)
+                    val ds = DatagramSocket(null)
+                    ds.reuseAddress = true
+                    ds.bind(InetSocketAddress(45800))
                     ds.broadcast = true; ds.soTimeout = 6000
                     val buf = ByteArray(256)
                     val pkt = DatagramPacket(buf, buf.size)
@@ -590,7 +757,7 @@ class MainActivity : AppCompatActivity() {
             scope.launch(Dispatchers.IO) {
                 val found = discoverAndConnect(code)
                 withContext(Dispatchers.Main) {
-                    if (found) { connected = true; updateStatus(); Toast.makeText(this@MainActivity, "配对成功", Toast.LENGTH_SHORT).show() }
+                    if (found) { connected = true; updateStatus(); refreshStatusText(); Toast.makeText(this@MainActivity, "配对成功，数据已同步", Toast.LENGTH_SHORT).show() }
                     else { pairStatus.text = "连接失败：没找到该码对应的电脑，或电脑端未启动" }
                 }
             }
@@ -601,7 +768,10 @@ class MainActivity : AppCompatActivity() {
     private fun discoverAndConnect(code: String): Boolean {
         return try {
             var targetIp: String? = null
-            val ds = DatagramSocket(45800)
+            // 允许与"自动搜索"共用 45800，避免端口占用导致连接失败
+            val ds = DatagramSocket(null)
+            ds.reuseAddress = true
+            ds.bind(InetSocketAddress(45800))
             ds.broadcast = true; ds.soTimeout = 8000
             val deadline = System.currentTimeMillis() + 8000
             val buf = ByteArray(256)
@@ -698,6 +868,8 @@ class MainActivity : AppCompatActivity() {
         saveLocal()
         // 同步过来的新任务也要调度提醒
         tasks.forEach { scheduleReminder(it) }
+        lastSyncTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        runOnUiThread { refreshStatusText() }
     }
 
     private fun startReceiveLoop(r: DataInputStream) {
@@ -715,7 +887,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             connected = false
-            withContext(Dispatchers.Main) { statusText.text = "连接已断开" }
+            withContext(Dispatchers.Main) { refreshStatusText() }
         }
     }
 
@@ -729,8 +901,9 @@ class MainActivity : AppCompatActivity() {
     class TaskAdapter(
         private val items: MutableList<Task>,
         val onToggle: (Task) -> Unit,
-        val onDelete: (Task) -> Unit,
-        val onAddSub: (String, String) -> Unit
+        val onDelete: (String) -> Unit,
+        val onAddSub: (String, String) -> Unit,
+        val onSubToggle: (String) -> Unit
     ) : RecyclerView.Adapter<TaskAdapter.VH>() {
 
         class VH(v: View) : RecyclerView.ViewHolder(v) {
@@ -750,6 +923,8 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(h: VH, pos: Int) {
             val t = items[pos]
+            // 修复复用 bug：先摘掉旧监听，再设值，最后挂新监听，避免滑动时误触发上一次的任务
+            h.check.setOnCheckedChangeListener(null)
             h.check.isChecked = t.done
             h.title.text = t.title
             h.meta.text = buildString {
@@ -764,15 +939,16 @@ class MainActivity : AppCompatActivity() {
                 if (t.subtasks.isNotEmpty()) append("☑ ${t.subtasks.count { it.done }}/${t.subtasks.size}")
             }
             h.check.setOnCheckedChangeListener { _, _ -> onToggle(t) }
-            h.del.setOnClickListener { onDelete(t) }
+            h.del.setOnClickListener { onDelete(t.id) }
             h.subs.removeAllViews()
             for (s in t.subtasks) {
                 val row = LinearLayout(h.itemView.context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = android.view.Gravity.CENTER_VERTICAL
                 }
-                val cb = CheckBox(h.itemView.context).apply { isChecked = s.done }
-                cb.setOnCheckedChangeListener { _, checked -> s.done = checked; t.updatedAt = System.currentTimeMillis() }
+                val cb = CheckBox(h.itemView.context)
+                cb.isChecked = s.done
+                cb.setOnCheckedChangeListener { _, checked -> s.done = checked; onSubToggle(t.id) }
                 val tv = TextView(h.itemView.context).apply { text = s.title; textSize = 13f }
                 row.addView(cb); row.addView(tv)
                 h.subs.addView(row)
