@@ -2,7 +2,9 @@ package com.xiaodida.app
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.core.content.ContextCompat
@@ -35,10 +37,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var adapter: TaskAdapter
 
-    private val tasks = mutableListOf<Task>()
+    private val tasks = mutableListOf<Task>()          // 全量数据
+    private val visibleTasks = mutableListOf<Task>()   // 当前筛选后展示的数据（adapter 持有它）
     private var lists = JSONArray()
     private var templates = JSONArray()
     private val deletions = HashMap<String, Long>()
+
+    // 筛选状态：null=全部, "high"=高优先级, 其他=listId
+    private var filterKey: String? = null
 
     private var socket: Socket? = null
     private var writer: DataOutputStream? = null
@@ -55,7 +61,7 @@ class MainActivity : AppCompatActivity() {
         input = findViewById(R.id.input)
         statusText = findViewById(R.id.statusText)
 
-        adapter = TaskAdapter(tasks,
+        adapter = TaskAdapter(visibleTasks,
             onToggle = { toggleTask(it.id) },
             onDelete = { deleteTask(it.id) },
             onAddSub = { taskId, title -> addSubtask(taskId, title) }
@@ -64,11 +70,13 @@ class MainActivity : AppCompatActivity() {
         recycler.adapter = adapter
 
         loadLocal()
-        adapter.notifyDataSetChanged()
+        refreshView()
 
         findViewById<Button>(R.id.addBtn).setOnClickListener { addTask() }
         input.setOnEditorActionListener { _, _, _ -> addTask(); true }
         findViewById<Button>(R.id.pairBtn).setOnClickListener { showPairDialog() }
+        findViewById<Button>(R.id.templateBtn).setOnClickListener { showTemplateDialog() }
+        findViewById<Button>(R.id.backupBtn).setOnClickListener { showBackupDialog() }
 
         // 通知权限与渠道
         ReminderReceiver.createChannel(this)
@@ -186,6 +194,52 @@ class MainActivity : AppCompatActivity() {
 
     private fun uid() = "${System.currentTimeMillis()}_${(1000..9999).random()}"
 
+    /** 按当前筛选条件重建 visibleTasks 并刷新界面 */
+    private fun refreshView() {
+        visibleTasks.clear()
+        val filtered = when {
+            filterKey == null -> tasks
+            filterKey == "high" -> tasks.filter { it.priority >= 3 && !it.done }
+            else -> tasks.filter { it.listId == filterKey }
+        }
+        visibleTasks.addAll(filtered.filter { !it.done } + filtered.filter { it.done })
+        adapter.notifyDataSetChanged()
+        renderFilterBar()
+    }
+
+    /** 渲染顶部筛选栏：全部 / 高优先级 / 各清单 */
+    private fun renderFilterBar() {
+        val bar = findViewById<LinearLayout>(R.id.filterBar) ?: return
+        bar.removeAllViews()
+        val entries = mutableListOf<Pair<String?, String>>()
+        entries.add(null to "全部")
+        entries.add("high" to "⚑高优先")
+        for (i in 0 until lists.length()) {
+            val l = lists.optJSONObject(i) ?: continue
+            val id = l.optString("id", "")
+            val name = l.optString("name", "")
+            if (id.isNotEmpty()) entries.add(id to name)
+        }
+        for ((key, label) in entries) {
+            val btn = Button(this).apply {
+                text = label
+                textSize = 12f
+                minWidth = 0
+                setPadding(16, 6, 16, 6)
+                isAllCaps = false
+                if (key == filterKey) {
+                    setBackgroundColor(0xFF4772FA.toInt())
+                    setTextColor(0xFFFFFFFF.toInt())
+                } else {
+                    setBackgroundColor(0xFFE8ECF5.toInt())
+                    setTextColor(0xFF4B5566.toInt())
+                }
+                setOnClickListener { filterKey = key; refreshView() }
+            }
+            bar.addView(btn)
+        }
+    }
+
     // ---------- 任务操作 ----------
     data class Parsed(val title: String, val dueDate: String, val dueTime: String)
 
@@ -198,7 +252,7 @@ class MainActivity : AppCompatActivity() {
             updatedAt = System.currentTimeMillis())
         tasks.add(0, task)
         input.setText("")
-        saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
+        saveLocal(); refreshView(); pushSnapshot()
         if (task.dueDate.isNotEmpty() && task.dueTime.isNotEmpty()) scheduleReminder(task)
     }
 
@@ -276,21 +330,158 @@ class MainActivity : AppCompatActivity() {
         val t = tasks.find { it.id == id } ?: return
         t.done = !t.done; t.updatedAt = System.currentTimeMillis()
         if (t.done) ReminderScheduler.cancel(this, t.id) else scheduleReminder(t)
-        saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
+        saveLocal(); refreshView(); pushSnapshot()
     }
 
     private fun deleteTask(id: String) {
         tasks.removeAll { it.id == id }
         deletions[id] = System.currentTimeMillis()
         ReminderScheduler.cancel(this, id)
-        saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
+        saveLocal(); refreshView(); pushSnapshot()
     }
 
     private fun addSubtask(taskId: String, title: String) {
         val t = tasks.find { it.id == taskId } ?: return
         t.subtasks.add(Task.Sub(uid(), title, false))
         t.updatedAt = System.currentTimeMillis()
-        saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
+        saveLocal(); refreshView(); pushSnapshot()
+    }
+
+    // ---------- 模板套用 ----------
+    private fun showTemplateDialog() {
+        if (templates.length() == 0) {
+            Toast.makeText(this, "还没有模板，先在电脑端建好并同步过来", Toast.LENGTH_LONG).show()
+            return
+        }
+        val view = layoutInflater.inflate(R.layout.dialog_template, null)
+        val spinner = view.findViewById<Spinner>(R.id.templateSpinner)
+        val projectInput = view.findViewById<EditText>(R.id.templateProject)
+        val dateInput = view.findViewById<EditText>(R.id.templateDate)
+        val listInput = view.findViewById<EditText>(R.id.templateList)
+        val emptyTip = view.findViewById<TextView>(R.id.templateEmpty)
+        val result = view.findViewById<TextView>(R.id.templateResult)
+        dateInput.setText(SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()))
+
+        // 模板名列表
+        val names = mutableListOf<String>()
+        for (i in 0 until templates.length()) {
+            val tp = templates.optJSONObject(i) ?: continue
+            val n = tp.optString("name", "未命名")
+            names.add("$n（${tp.optJSONArray("items")?.length() ?: 0} 项）")
+        }
+        val adapterSpin = ArrayAdapter(this, android.R.layout.simple_spinner_item, names)
+        adapterSpin.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapterSpin
+        if (names.isEmpty()) emptyTip.visibility = View.VISIBLE
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("套用模板")
+            .setView(view)
+            .setPositiveButton("关闭", null)
+            .create()
+        dialog.show()
+
+        fun apply(mode: String) {
+            val pos = spinner.selectedItemPosition
+            if (pos < 0 || pos >= templates.length()) { Toast.makeText(this, "请选一个模板", Toast.LENGTH_SHORT).show(); return }
+            val tp = templates.optJSONObject(pos) ?: return
+            val items = tp.optJSONArray("items") ?: JSONArray()
+            if (items.length() == 0) { Toast.makeText(this, "这个模板没有固定项", Toast.LENGTH_SHORT).show(); return }
+            val project = projectInput.text.toString().trim()
+            val baseDate = dateInput.text.toString().trim()
+            val listId = listInput.text.toString().trim().ifEmpty { "inbox" }
+            val prefix = if (project.isEmpty()) "" else "$project · "
+            val now = System.currentTimeMillis()
+            val created = mutableListOf<Task>()
+
+            if (mode == "subs") {
+                // 单任务 + 子任务
+                val mainTitle = project.ifEmpty { tp.optString("name", "新项目") }
+                val main = Task(uid(), mainTitle, false, baseDate, "", updatedAt = now, listId = listId)
+                for (k in 0 until items.length()) {
+                    val it = items.optJSONObject(k) ?: continue
+                    main.subtasks.add(Task.Sub(uid(), it.optString("title", ""), false))
+                }
+                created.add(main)
+            } else {
+                // 多个独立任务
+                for (k in 0 until items.length()) {
+                    val it = items.optJSONObject(k) ?: continue
+                    val day = it.optInt("day", 0)
+                    var due = ""
+                    if (baseDate.isNotEmpty() && day > 0) {
+                        try {
+                            val cal = Calendar.getInstance()
+                            cal.time = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).parse(baseDate)
+                            cal.add(Calendar.DATE, day)
+                            due = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(cal.time)
+                        } catch (e: Exception) { due = baseDate }
+                    } else if (baseDate.isNotEmpty()) due = baseDate
+                    created.add(Task(uid(), prefix + it.optString("title", ""), false,
+                        due, it.optString("time", ""), it.optInt("remind", 15),
+                        it.optInt("priority", 0), listId, updatedAt = now))
+                }
+            }
+            tasks.addAll(0, created)
+            created.forEach { it.updatedAt = now }
+            saveLocal(); refreshView(); pushSnapshot()
+            created.forEach { scheduleReminder(it) }
+            result.text = "✓ 已生成 ${created.size} 项，已同步（如已配对）"
+        }
+
+        view.findViewById<Button>(R.id.btnTemplateTasks).setOnClickListener { apply("tasks") }
+        view.findViewById<Button>(R.id.btnTemplateSubs).setOnClickListener { apply("subs") }
+    }
+
+    // ---------- 备份 ----------
+    private fun showBackupDialog() {
+        val items = arrayOf("导出到剪贴板", "从剪贴板导入", "取消")
+        android.app.AlertDialog.Builder(this)
+            .setTitle("数据备份")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> exportToClipboard()
+                    1 -> importFromClipboard()
+                }
+            }.show()
+    }
+
+    private fun exportToClipboard() {
+        val payload = JSONObject()
+        val arr = JSONArray()
+        for (t in tasks) arr.put(taskToJson(t))
+        payload.put("tasks", arr); payload.put("lists", lists)
+        payload.put("templates", templates); payload.put("schemaVersion", 2)
+        val d = JSONObject(); for ((k, v) in deletions) d.put(k, v); payload.put("deletions", d)
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.primaryClip = android.content.ClipData.newPlainText("小滴答备份", payload.toString())
+        Toast.makeText(this, "已复制备份到剪贴板（可粘贴保存）", Toast.LENGTH_LONG).show()
+    }
+
+    private fun importFromClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val text = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+        if (text.isNullOrEmpty()) { Toast.makeText(this, "剪贴板是空的", Toast.LENGTH_SHORT).show(); return }
+        val data = try { JSONObject(text) } catch (e: Exception) {
+            Toast.makeText(this, "剪贴板内容不是有效备份", Toast.LENGTH_SHORT).show(); return
+        }
+        val arr = data.optJSONArray("tasks") ?: JSONArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("确认导入")
+            .setMessage("将用备份中的 ${arr.length()} 条任务覆盖当前 ${tasks.size} 条，确定吗？")
+            .setPositiveButton("确定导入") { _, _ ->
+                tasks.clear()
+                for (i in 0 until arr.length()) tasks.add(taskFromJson(arr.getJSONObject(i)))
+                lists = data.optJSONArray("lists") ?: JSONArray()
+                templates = data.optJSONArray("templates") ?: JSONArray()
+                deletions.clear()
+                val dj = data.optJSONObject("deletions") ?: JSONObject()
+                for (k in dj.keys()) deletions[k] = dj.getLong(k)
+                filterKey = null
+                saveLocal(); refreshView(); pushSnapshot()
+                Toast.makeText(this, "导入成功", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null).show()
     }
 
     // ---------- 配对界面 ----------
@@ -471,7 +662,7 @@ class MainActivity : AppCompatActivity() {
                     "sync" -> {
                         msg.optJSONObject("snap")?.let { snap ->
                             applySnapshot(snap)
-                            withContext(Dispatchers.Main) { adapter.notifyDataSetChanged() }
+                            withContext(Dispatchers.Main) { refreshView() }
                         }
                     }
                     "pong" -> {}

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="从模板一键生成待办（模板在电脑端编辑，会自动同步过来）"
+        android:textSize="12sp"
+        android:textColor="#7A8496"
+        android:paddingBottom="10dp" />
+
+    <TextView
+        android:id="@+id/templateEmpty"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="还没有模板。先在电脑端建好模板，配对同步后这里就会出现。"
+        android:textSize="12sp"
+        android:textColor="#A3ABB9"
+        android:visibility="gone"
+        android:paddingBottom="8dp" />
+
+    <Spinner
+        android:id="@+id/templateSpinner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp" />
+
+    <EditText
+        android:id="@+id/templateProject"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="项目名称（可选，会加在标题前）"
+        android:textSize="13sp" />
+
+    <EditText
+        android:id="@+id/templateDate"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="起始日期 yyyy-MM-dd（留空=今天）"
+        android:inputType="date"
+        android:textSize="13sp" />
+
+    <EditText
+        android:id="@+id/templateList"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="清单名（可选，默认 inbox）"
+        android:textSize="13sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="8dp">
+        <Button
+            android:id="@+id/btnTemplateTasks"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="生成多个任务"
+            android:textSize="11sp" />
+        <Button
+            android:id="@+id/btnTemplateSubs"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="生成单任务+子任务"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/templateResult"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="12sp"
+        android:textColor="#4772FA"
+        android:paddingTop="8dp" />
+</LinearLayout>
