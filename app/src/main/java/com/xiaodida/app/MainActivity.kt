@@ -78,7 +78,8 @@ class MainActivity : AppCompatActivity() {
             onToggle = { toggleTask(it.id) },
             onDelete = { id -> confirmDelete(id) },
             onAddSub = { taskId, title -> addSubtask(taskId, title) },
-            onSubToggle = { taskId -> onSubtaskChanged(taskId) }
+            onSubToggle = { taskId -> onSubtaskChanged(taskId) },
+            onEdit = { id -> showEditDialog(id) }
         )
         recycler.layoutManager = LinearLayoutManager(this)
         recycler.adapter = adapter
@@ -113,6 +114,8 @@ class MainActivity : AppCompatActivity() {
         ReminderScheduler.rescheduleAll(this)
         // 处理从通知点进来的任务定位
         handleFocusTaskIntent(intent)
+        // 静默重连上次配对的电脑
+        trySilentReconnect()
     }
 
     private fun requestNotifyPermissionIfNeeded() {
@@ -517,8 +520,54 @@ class MainActivity : AppCompatActivity() {
         val t = tasks.find { it.id == id } ?: return
         android.app.AlertDialog.Builder(this)
             .setTitle("删除任务")
-            .setMessage("确定删除「${t.title}」吗？删除后电脑端也会同步消失。")
+            .setMessage("确定删除「${t.title}」吗？删除后电脑端也会同步消失。\n\n长按任务标题可编辑。")
             .setPositiveButton("删除") { _, _ -> deleteTask(id) }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** 长按任务标题 → 编辑标题/日期/时间/提醒/优先级/重复/备注 */
+    private fun showEditDialog(id: String) {
+        val t = tasks.find { it.id == id } ?: return
+        val view = layoutInflater.inflate(R.layout.dialog_edit, null)
+        val titleI = view.findViewById<EditText>(R.id.editTitle)
+        val dateI = view.findViewById<EditText>(R.id.editDate)
+        val timeI = view.findViewById<EditText>(R.id.editTime)
+        val noteI = view.findViewById<EditText>(R.id.editNote)
+        val remindS = view.findViewById<Spinner>(R.id.editRemind)
+        val priS = view.findViewById<Spinner>(R.id.editPriority)
+        val repS = view.findViewById<Spinner>(R.id.editRepeat)
+        titleI.setText(t.title)
+        dateI.setText(t.dueDate)
+        timeI.setText(t.dueTime)
+        noteI.setText(t.note)
+
+        val remindValues = listOf(0, 5, 15, 30, 60, 1440)
+        val priValues = listOf(0, 1, 3)
+        val repValues = listOf("none", "daily", "weekdays", "weekly", "monthly")
+        remindS.setSelection(remindValues.indexOf(t.remind).coerceAtLeast(0))
+        priS.setSelection(priValues.indexOf(t.priority).coerceAtLeast(0))
+        repS.setSelection(repValues.indexOf(t.repeat).coerceAtLeast(0))
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("编辑任务")
+            .setView(view)
+            .setPositiveButton("保存") { _, _ ->
+                val newTitle = titleI.text.toString().trim()
+                if (newTitle.isEmpty()) { Toast.makeText(this, "标题不能为空", Toast.LENGTH_SHORT).show(); return@setPositiveButton }
+                t.title = newTitle
+                t.dueDate = dateI.text.toString().trim()
+                t.dueTime = timeI.text.toString().trim()
+                t.note = noteI.text.toString().trim()
+                t.remind = remindValues.getOrElse(remindS.selectedItemPosition) { 15 }
+                t.priority = priValues.getOrElse(priS.selectedItemPosition) { 0 }
+                t.repeat = repValues.getOrElse(repS.selectedItemPosition) { "none" }
+                t.updatedAt = System.currentTimeMillis()
+                // 重新调度提醒（先取消旧的）
+                ReminderScheduler.cancel(this, t.id)
+                if (!t.done && t.dueDate.isNotEmpty() && t.dueTime.isNotEmpty()) scheduleReminder(t)
+                saveLocal(); refreshView(); pushSnapshot()
+                Toast.makeText(this, "已保存并同步", Toast.LENGTH_SHORT).show()
+            }
             .setNegativeButton("取消", null).show()
     }
 
@@ -676,22 +725,54 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "剪贴板内容不是有效备份", Toast.LENGTH_SHORT).show(); return
         }
         val arr = data.optJSONArray("tasks") ?: JSONArray()
+        val ver = data.optInt("schemaVersion", 0)
+        if (ver <= 0) { Toast.makeText(this, "备份格式不认识（缺 schemaVersion）", Toast.LENGTH_SHORT).show(); return }
+        // 先自动备份当前数据到剪贴板（要导入的 text 已存局部变量）
+        val currentBackup = JSONObject().apply {
+            put("tasks", JSONArray().apply { for (t in tasks) put(taskToJson(t)) })
+            put("lists", lists); put("templates", templates); put("schemaVersion", 2)
+            put("deletions", JSONObject().apply { for ((k, v) in deletions) put(k, v) })
+        }
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("小滴答-导入前备份", currentBackup.toString()))
+
         android.app.AlertDialog.Builder(this)
-            .setTitle("确认导入")
-            .setMessage("将用备份中的 ${arr.length()} 条任务覆盖当前 ${tasks.size} 条，确定吗？")
-            .setPositiveButton("确定导入") { _, _ ->
-                tasks.clear()
-                for (i in 0 until arr.length()) tasks.add(taskFromJson(arr.getJSONObject(i)))
-                lists = data.optJSONArray("lists") ?: JSONArray()
-                templates = data.optJSONArray("templates") ?: JSONArray()
-                deletions.clear()
-                val dj = data.optJSONObject("deletions") ?: JSONObject()
-                for (k in dj.keys()) deletions[k] = dj.getLong(k)
-                filterKey = null
-                saveLocal(); refreshView(); pushSnapshot()
-                Toast.makeText(this, "导入成功", Toast.LENGTH_SHORT).show()
-            }
+            .setTitle("导入备份")
+            .setMessage("备份含 ${arr.length()} 条任务。当前数据已自动复制到剪贴板（可粘贴保存）。\n\n合并=保留两边按时间取新（推荐）；覆盖=丢弃当前全部。")
+            .setPositiveButton("合并（推荐）") { _, _ -> doImport(data, merge = true) }
+            .setNeutralButton("覆盖") { _, _ -> doImport(data, merge = false) }
             .setNegativeButton("取消", null).show()
+    }
+
+    /** 执行导入：merge=true 按 id+updatedAt 合并；false 全量覆盖 */
+    private fun doImport(data: JSONObject, merge: Boolean) {
+        val arr = data.optJSONArray("tasks") ?: JSONArray()
+        if (merge) {
+            val map = HashMap<String, Task>()
+            for (t in tasks) map[t.id] = t
+            for (i in 0 until arr.length()) {
+                val j = arr.optJSONObject(i) ?: continue
+                val incoming = taskFromJson(j)
+                val cur = map[incoming.id]
+                if (cur == null || incoming.updatedAt > cur.updatedAt) map[incoming.id] = incoming
+            }
+            tasks.clear(); tasks.addAll(map.values.sortedByDescending { it.updatedAt })
+            val dj = data.optJSONObject("deletions") ?: JSONObject()
+            for (k in dj.keys()) deletions[k] = maxOf(deletions[k] ?: 0, dj.getLong(k))
+        } else {
+            tasks.clear()
+            for (i in 0 until arr.length()) tasks.add(taskFromJson(arr.getJSONObject(i)))
+            lists = data.optJSONArray("lists") ?: JSONArray()
+            templates = data.optJSONArray("templates") ?: JSONArray()
+            deletions.clear()
+            val dj = data.optJSONObject("deletions") ?: JSONObject()
+            for (k in dj.keys()) deletions[k] = dj.getLong(k)
+        }
+        // 清单/模板：备份里有就用备份的（一般比本机全）
+        data.optJSONArray("lists")?.let { if (it.length() > 0) lists = it }
+        data.optJSONArray("templates")?.let { if (it.length() > 0) templates = it }
+        filterKey = null; searchText = ""
+        saveLocal(); refreshView(); pushSnapshot()
+        Toast.makeText(this, "导入成功（${if (merge) "合并" else "覆盖"}）", Toast.LENGTH_SHORT).show()
     }
 
     // ---------- 配对界面 ----------
@@ -764,6 +845,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 用已知 IP 建立 TCP 连接 + 握手 + 同步（配对与静默重连共用） */
+    private fun connectTo(ip: String, code: String): Boolean {
+        return try {
+            val s = Socket()
+            s.connect(InetSocketAddress(ip, 45801), 5000)
+            val w = DataOutputStream(s.getOutputStream())
+            val r = DataInputStream(s.getInputStream())
+            sendMsg(w, JSONObject().put("code", code).put("type", "hello"))
+            val reply = recvMsg(r) ?: return false
+            if (!reply.optBoolean("ok", false)) return false
+            socket = s; writer = w; connected = true
+            sendSnapshotNow(r)
+            startReceiveLoop(r)
+            runOnUiThread { refreshStatusText() }
+            true
+        } catch (e: Exception) { false }
+    }
+
+    /** 启动时静默重连上次配对的电脑（同一 WiFi 下） */
+    private fun trySilentReconnect() {
+        val ip = prefs.getString("peerIp", null) ?: return
+        val code = prefs.getString("peerCode", null) ?: return
+        statusText.text = "正在重连上次的电脑…"
+        scope.launch(Dispatchers.IO) {
+            val ok = connectTo(ip, code)
+            withContext(Dispatchers.Main) {
+                if (ok) { refreshStatusText(); Toast.makeText(this@MainActivity, "已自动重连电脑", Toast.LENGTH_SHORT).show() }
+                else refreshStatusText()   // 失败退回手动，不打扰用户
+            }
+        }
+    }
+
     /** UDP 发现目标电脑，然后 TCP 直连 */
     private fun discoverAndConnect(code: String): Boolean {
         return try {
@@ -787,22 +900,9 @@ class MainActivity : AppCompatActivity() {
             }
             ds.close()
             if (targetIp == null) return false
-
-            val s = Socket()
-            s.connect(InetSocketAddress(targetIp, 45801), 5000)
-            val w = DataOutputStream(s.getOutputStream())
-            val r = DataInputStream(s.getInputStream())
-            // 握手
-            sendMsg(w, JSONObject().put("code", code).put("type", "hello"))
-            val reply = recvMsg(r) ?: return false
-            if (!reply.optBoolean("ok", false)) return false
-
-            socket = s; writer = w
-            // 互发快照
-            sendSnapshotNow(r)
-            // 启动接收循环
-            startReceiveLoop(r)
-            true
+            // 保存电脑信息，供重启后静默重连
+            prefs.edit().putString("peerIp", targetIp).putString("peerCode", code).apply()
+            connectTo(targetIp, code)
         } catch (e: Exception) {
             false
         }
@@ -903,7 +1003,8 @@ class MainActivity : AppCompatActivity() {
         val onToggle: (Task) -> Unit,
         val onDelete: (String) -> Unit,
         val onAddSub: (String, String) -> Unit,
-        val onSubToggle: (String) -> Unit
+        val onSubToggle: (String) -> Unit,
+        val onEdit: (String) -> Unit
     ) : RecyclerView.Adapter<TaskAdapter.VH>() {
 
         class VH(v: View) : RecyclerView.ViewHolder(v) {
@@ -927,6 +1028,7 @@ class MainActivity : AppCompatActivity() {
             h.check.setOnCheckedChangeListener(null)
             h.check.isChecked = t.done
             h.title.text = t.title
+            h.title.setOnLongClickListener { onEdit(t.id); true }
             h.meta.text = buildString {
                 if (t.dueDate.isNotEmpty()) {
                     append("◷ ${t.dueDate}")

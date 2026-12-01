@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="remind_options">
+        <item>不提醒</item>
+        <item>提前5分钟</item>
+        <item>提前15分钟</item>
+        <item>提前30分钟</item>
+        <item>提前1小时</item>
+        <item>提前1天</item>
+    </string-array>
+    <string-array name="priority_options">
+        <item>普通</item>
+        <item>中等</item>
+        <item>高</item>
+    </string-array>
+    <string-array name="repeat_options">
+        <item>不重复</item>
+        <item>每天</item>
+        <item>工作日</item>
+        <item>每周</item>
+        <item>每月</item>
+    </string-array>
+</resources>
