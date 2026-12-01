@@ -8,9 +8,10 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="输入电脑端显示的 6 位配对码"
-        android:textSize="13sp"
-        android:textColor="#7A8496" />
+        android:text="① 电脑双击「小滴答.exe」　② 看底部蓝色条里的 6 位码　③ 这里输入并连接"
+        android:textSize="12sp"
+        android:textColor="#4772FA"
+        android:lineSpacingExtra="2dp" />
 
     <EditText
         android:id="@+id/codeInput"
@@ -56,8 +57,9 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="提示：手机和电脑需连同一个 WiFi，且电脑端已启动配对程序。"
+        android:text="前提：手机和电脑连同一个 WiFi；电脑端 exe 保持开着。若搜不到，确认电脑没开 AP 隔离，或手动输入 6 位码。"
         android:textSize="11sp"
         android:textColor="#A3ABB9"
-        android:paddingTop="8dp" />
+        android:paddingTop="8dp"
+        android:lineSpacingExtra="2dp" />
 </LinearLayout>

@@ -1,7 +1,11 @@
 package com.xiaodida.app
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -65,15 +69,86 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.addBtn).setOnClickListener { addTask() }
         input.setOnEditorActionListener { _, _, _ -> addTask(); true }
         findViewById<Button>(R.id.pairBtn).setOnClickListener { showPairDialog() }
+
+        // 通知权限与渠道
+        ReminderReceiver.createChannel(this)
+        requestNotifyPermissionIfNeeded()
+        // 重建未完成提醒（应用重启后闹钟可能已失效）
+        ReminderScheduler.rescheduleAll(this)
+    }
+
+    private fun requestNotifyPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            Toast.makeText(this,
+                if (granted) "已开启提醒通知" else "未授权通知，到点提醒将无法显示（可在设置里开启）",
+                Toast.LENGTH_LONG).show()
+        }
     }
 
     // ---------- 数据 ----------
+    /** 与电脑端/网页端一致的完整任务结构（schemaVersion=2） */
     data class Task(
         val id: String, var title: String, var done: Boolean,
-        var dueDate: String, var updatedAt: Long,
+        var dueDate: String = "", var dueTime: String = "",
+        var remind: Int = 15, var priority: Int = 0, var listId: String = "inbox",
+        var note: String = "", var repeat: String = "none",
+        var completedAt: String = "", var notified: Boolean = false,
+        var updatedAt: Long = 0,
         val subtasks: MutableList<Sub> = mutableListOf()
     ) {
         data class Sub(val id: String, var title: String, var done: Boolean)
+    }
+
+    private fun taskFromJson(t: JSONObject): Task {
+        val task = Task(
+            id = t.optString("id", uid()),
+            title = t.optString("title", ""),
+            done = t.optBoolean("done", false),
+            dueDate = t.optString("dueDate", ""),
+            dueTime = t.optString("dueTime", ""),
+            remind = t.optInt("remind", 15),
+            priority = t.optInt("priority", 0),
+            listId = t.optString("listId", "inbox"),
+            note = t.optString("note", ""),
+            repeat = t.optString("repeat", "none"),
+            completedAt = t.optString("completedAt", ""),
+            notified = t.optBoolean("notified", false),
+            updatedAt = t.optLong("updatedAt", 0)
+        )
+        val subs = t.optJSONArray("subtasks") ?: JSONArray()
+        for (j in 0 until subs.length()) {
+            val s = subs.getJSONObject(j)
+            task.subtasks.add(Task.Sub(s.optString("id", uid()), s.optString("title", ""), s.optBoolean("done", false)))
+        }
+        return task
+    }
+
+    private fun taskToJson(t: Task): JSONObject {
+        val x = JSONObject()
+        x.put("id", t.id); x.put("title", t.title); x.put("done", t.done)
+        x.put("dueDate", t.dueDate); x.put("dueTime", t.dueTime)
+        x.put("remind", t.remind); x.put("priority", t.priority); x.put("listId", t.listId)
+        x.put("note", t.note); x.put("repeat", t.repeat)
+        x.put("completedAt", t.completedAt); x.put("notified", t.notified)
+        x.put("updatedAt", t.updatedAt)
+        val sa = JSONArray()
+        for (s in t.subtasks) {
+            val y = JSONObject(); y.put("id", s.id); y.put("title", s.title); y.put("done", s.done)
+            sa.put(y)
+        }
+        x.put("subtasks", sa)
+        return x
     }
 
     private fun loadLocal() {
@@ -82,26 +157,7 @@ class MainActivity : AppCompatActivity() {
             val o = JSONObject(raw)
             tasks.clear()
             val arr = o.optJSONArray("tasks") ?: JSONArray()
-            for (i in 0 until arr.length()) {
-                val t = arr.getJSONObject(i)
-                val task = Task(
-                    id = t.optString("id", uid()),
-                    title = t.optString("title", ""),
-                    done = t.optBoolean("done", false),
-                    dueDate = t.optString("dueDate", ""),
-                    updatedAt = t.optLong("updatedAt", 0)
-                )
-                val subs = t.optJSONArray("subtasks") ?: JSONArray()
-                for (j in 0 until subs.length()) {
-                    val s = subs.getJSONObject(j)
-                    task.subtasks.add(Task.Sub(
-                        s.optString("id", uid()),
-                        s.optString("title", ""),
-                        s.optBoolean("done", false)
-                    ))
-                }
-                tasks.add(task)
-            }
+            for (i in 0 until arr.length()) tasks.add(taskFromJson(arr.getJSONObject(i)))
             lists = o.optJSONArray("lists") ?: JSONArray()
             templates = o.optJSONArray("templates") ?: JSONArray()
             val dels = o.optJSONObject("deletions") ?: JSONObject()
@@ -116,20 +172,9 @@ class MainActivity : AppCompatActivity() {
         try {
             val o = JSONObject()
             val arr = JSONArray()
-            for (t in tasks) {
-                val x = JSONObject()
-                x.put("id", t.id); x.put("title", t.title); x.put("done", t.done)
-                x.put("dueDate", t.dueDate); x.put("updatedAt", t.updatedAt)
-                val sa = JSONArray()
-                for (s in t.subtasks) {
-                    val y = JSONObject()
-                    y.put("id", s.id); y.put("title", s.title); y.put("done", s.done)
-                    sa.put(y)
-                }
-                x.put("subtasks", sa)
-                arr.put(x)
-            }
+            for (t in tasks) arr.put(taskToJson(t))
             o.put("tasks", arr); o.put("lists", lists); o.put("templates", templates)
+            o.put("schemaVersion", 2)
             val d = JSONObject()
             for ((k, v) in deletions) d.put(k, v)
             o.put("deletions", d)
@@ -142,49 +187,102 @@ class MainActivity : AppCompatActivity() {
     private fun uid() = "${System.currentTimeMillis()}_${(1000..9999).random()}"
 
     // ---------- 任务操作 ----------
+    data class Parsed(val title: String, val dueDate: String, val dueTime: String)
+
     private fun addTask() {
         val raw = input.text.toString().trim()
-        if (raw.isEmpty()) return
-        val parsed = parseQuick(raw)
-        val task = Task(uid(), parsed.first, false, parsed.second, System.currentTimeMillis())
+        if (raw.isEmpty()) { Toast.makeText(this, "先写点什么吧", Toast.LENGTH_SHORT).show(); return }
+        val p = parseQuick(raw)
+        if (p.title.isEmpty()) { Toast.makeText(this, "没识别到任务内容", Toast.LENGTH_SHORT).show(); return }
+        val task = Task(uid(), p.title, false, p.dueDate, p.dueTime,
+            updatedAt = System.currentTimeMillis())
         tasks.add(0, task)
         input.setText("")
         saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
+        if (task.dueDate.isNotEmpty() && task.dueTime.isNotEmpty()) scheduleReminder(task)
     }
 
-    /** 简易自然语言解析：识别"今天/明天/后天/N天后"和"上午/下午X点" */
-    private fun parseQuick(text: String): Pair<String, String> {
+    /**
+     * 自然语言解析：识别日期词（今天/明天/后天/N天后/周X）与时间点（下午3点/15:00/早上9点半）。
+     * 返回 (标题, 日期 yyyy-MM-dd, 时间 HH:mm)。标题里会剔除已识别的时间词。
+     */
+    private fun parseQuick(text: String): Parsed {
         var t = text.trim()
         var date = ""
-        val today = Calendar.getInstance()
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val cal = Calendar.getInstance()
+
+        // --- 日期 ---
         when {
-            Regex("大后天").containsMatchIn(t) -> { today.add(Calendar.DATE, 3); date = fmt.format(today.time); t = t.replace("大后天", " ") }
-            Regex("后天").containsMatchIn(t) -> { today.add(Calendar.DATE, 2); date = fmt.format(today.time); t = t.replace("后天", " ") }
-            Regex("明天|明日").containsMatchIn(t) -> { today.add(Calendar.DATE, 1); date = fmt.format(today.time); t = t.replace(Regex("明天|明日"), " ") }
-            Regex("今天|今日").containsMatchIn(t) -> { date = fmt.format(today.time); t = t.replace(Regex("今天|今日"), " ") }
+            Regex("大后天").containsMatchIn(t) -> { cal.add(Calendar.DATE, 3); date = fmt.format(cal.time); t = t.replace("大后天", " ") }
+            Regex("后天").containsMatchIn(t) -> { cal.add(Calendar.DATE, 2); date = fmt.format(cal.time); t = t.replace("后天", " ") }
+            Regex("明天|明日").containsMatchIn(t) -> { cal.add(Calendar.DATE, 1); date = fmt.format(cal.time); t = t.replace(Regex("明天|明日"), " ") }
+            Regex("今天|今日").containsMatchIn(t) -> { date = fmt.format(cal.time); t = t.replace(Regex("今天|今日"), " ") }
         }
         if (date.isEmpty()) {
-            Regex("(\\d+)天后").find(t)?.let { m ->
+            Regex("(\\d{1,3})\\s*天后").find(t)?.let { m ->
                 val c = Calendar.getInstance(); c.add(Calendar.DATE, m.groupValues[1].toInt())
                 date = fmt.format(c.time); t = t.replace(m.value, " ")
             }
         }
-        // 去掉时间描述，保留标题
-        t = t.replace(Regex("(上午|下午|晚上|早上|中午)?\\s*\\d{1,2}\\s*[:点时]\\s*\\d{0,2}\\s*分?"), " ")
+        // 周几（本周或下周，取最近的未来日期）
+        if (date.isEmpty()) {
+            Regex("(下{1,2})?(?:周|星期)([一二三四五六日天1-7])").find(t)?.let { m ->
+                val map = mapOf("一" to 1, "二" to 2, "三" to 3, "四" to 4, "五" to 5, "六" to 6, "日" to 0, "天" to 0)
+                val target = m.groupValues[2].toIntOrNull() ?: (map[m.groupValues[2]] ?: 1)
+                val c = Calendar.getInstance()
+                var delta = (target - c.get(Calendar.DAY_OF_WEEK) + 7) % 7
+                if (m.groupValues[1].isNotEmpty()) delta += 7 * m.groupValues[1].length  // "下"或"下下"
+                if (delta == 0) delta = 7
+                c.add(Calendar.DATE, delta)
+                date = fmt.format(c.time); t = t.replace(m.value, " ")
+            }
+        }
+
+        // --- 时间点 ---
+        var time = ""
+        // 上午/下午/晚上 + 数字[:点]分[半]，"半"并入正则一次性吞掉
+        Regex("(凌晨|早上|上午|中午|下午|晚上|夜里)\\s*(\\d{1,2})\\s*[:点时]\\s*(\\d{1,2})?\\s*分?\\s*半?").find(t)?.let { m ->
+            var h = m.groupValues[2].toInt()
+            val min = m.groupValues[3].ifEmpty { "0" }.toInt()
+            val period = m.groupValues[1]
+            if ((period == "下午" || period == "晚上" || period == "夜里") && h < 12) h += 12
+            if (period == "中午" && h < 11) h += 12
+            if (period == "凌晨" && h == 12) h = 0
+            if (h in 0..23 && min in 0..59) time = "%02d:%02d".format(h, min)
+            t = t.replace(m.value, " ")
+        }
+        // 纯 24 小时制 15:00 / 15点 / 9点半
+        if (time.isEmpty()) {
+            Regex("(\\d{1,2})\\s*[:点时]\\s*(\\d{1,2})?\\s*分?\\s*半?").find(t)?.let { m ->
+                val h = m.groupValues[1].toInt()
+                val min = m.groupValues[2].ifEmpty { "0" }.toInt()
+                if (h in 0..23 && min in 0..59) time = "%02d:%02d".format(h, min)
+                t = t.replace(m.value, " ")
+            }
+        }
+        // 只剩"上午/下午"没有具体数字时不误造时间，仅剔除词
         t = t.replace(Regex("凌晨|早上|上午|中午|下午|晚上|夜里"), " ")
-        return Pair(t.replace(Regex("\\s+"), " ").trim(), date)
+
+        return Parsed(t.replace(Regex("\\s+"), " ").trim(), date, time)
+    }
+
+    /** 为有日期+时间的任务调度提醒；无时间则跳过 */
+    private fun scheduleReminder(t: Task) {
+        ReminderScheduler.schedule(this, taskToJson(t))
     }
 
     private fun toggleTask(id: String) {
         val t = tasks.find { it.id == id } ?: return
         t.done = !t.done; t.updatedAt = System.currentTimeMillis()
+        if (t.done) ReminderScheduler.cancel(this, t.id) else scheduleReminder(t)
         saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
     }
 
     private fun deleteTask(id: String) {
         tasks.removeAll { it.id == id }
         deletions[id] = System.currentTimeMillis()
+        ReminderScheduler.cancel(this, id)
         saveLocal(); adapter.notifyDataSetChanged(); pushSnapshot()
     }
 
@@ -319,19 +417,10 @@ class MainActivity : AppCompatActivity() {
     private fun buildSnapshot(): JSONObject {
         val o = JSONObject()
         val arr = JSONArray()
-        for (t in tasks) {
-            val x = JSONObject()
-            x.put("id", t.id); x.put("title", t.title); x.put("done", t.done)
-            x.put("dueDate", t.dueDate); x.put("updatedAt", t.updatedAt)
-            val sa = JSONArray()
-            for (s in t.subtasks) {
-                val y = JSONObject(); y.put("id", s.id); y.put("title", s.title); y.put("done", s.done)
-                sa.put(y)
-            }
-            x.put("subtasks", sa); arr.put(x)
-        }
+        for (t in tasks) arr.put(taskToJson(t))
         o.put("tasks", arr); o.put("lists", lists); o.put("templates", templates)
         val d = JSONObject(); for ((k, v) in deletions) d.put(k, v); o.put("deletions", d)
+        o.put("schemaVersion", 2)
         return o
     }
 
@@ -359,15 +448,7 @@ class MainActivity : AppCompatActivity() {
             val j = remoteTasks.getJSONObject(i)
             val id = j.optString("id", "")
             if (id.isEmpty()) continue
-            val incoming = Task(
-                id, j.optString("title", ""), j.optBoolean("done", false),
-                j.optString("dueDate", ""), j.optLong("updatedAt", 0)
-            )
-            val subs = j.optJSONArray("subtasks") ?: JSONArray()
-            for (k in 0 until subs.length()) {
-                val s = subs.getJSONObject(k)
-                incoming.subtasks.add(Task.Sub(s.optString("id", uid()), s.optString("title", ""), s.optBoolean("done", false)))
-            }
+            val incoming = taskFromJson(j)
             val cur = map[id]
             if (cur == null || incoming.updatedAt > cur.updatedAt) map[id] = incoming
         }
@@ -378,6 +459,8 @@ class MainActivity : AppCompatActivity() {
         lists = snap.optJSONArray("lists") ?: lists
         templates = snap.optJSONArray("templates") ?: templates
         saveLocal()
+        // 同步过来的新任务也要调度提醒
+        tasks.forEach { scheduleReminder(it) }
     }
 
     private fun startReceiveLoop(r: DataInputStream) {
@@ -433,7 +516,14 @@ class MainActivity : AppCompatActivity() {
             h.check.isChecked = t.done
             h.title.text = t.title
             h.meta.text = buildString {
-                if (t.dueDate.isNotEmpty()) append("◷ ${t.dueDate}  ")
+                if (t.dueDate.isNotEmpty()) {
+                    append("◷ ${t.dueDate}")
+                    if (t.dueTime.isNotEmpty()) append(" ${t.dueTime}")
+                    append("  ")
+                }
+                if (t.priority >= 2) append(if (t.priority == 3) "⚑高  " else "⚑中  ")
+                if (t.repeat != "none" && t.repeat.isNotEmpty()) append("↻重复  ")
+                if (t.remind > 0 && t.dueTime.isNotEmpty()) append("⏰提前${t.remind}分  ")
                 if (t.subtasks.isNotEmpty()) append("☑ ${t.subtasks.count { it.done }}/${t.subtasks.size}")
             }
             h.check.setOnCheckedChangeListener { _, _ -> onToggle(t) }
