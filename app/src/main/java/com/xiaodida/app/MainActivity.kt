@@ -70,7 +70,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- 数据 ----------
     data class Task(
         val id: String, var title: String, var done: Boolean,
-        var dueDate: String, val updatedAt: Long,
+        var dueDate: String, var updatedAt: Long,
         val subtasks: MutableList<Sub> = mutableListOf()
     ) {
         data class Sub(val id: String, var title: String, var done: Boolean)
