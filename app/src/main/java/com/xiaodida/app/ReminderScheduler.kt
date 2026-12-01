@@ -87,7 +87,7 @@ object ReminderScheduler {
                     t.optString("dueDate", "").isNotEmpty() && t.optString("dueTime", "").isNotEmpty()) {
                     val dueMs = computeTrigger(t.optString("dueDate"), t.optString("dueTime"), 0) ?: 0L
                     if (dueMs < now && now - dueMs <= 12 * 60 * 60 * 1000L) {
-                        ReminderReceiver.notifyMissed(ctx, t.optString("title", ""),
+                        ReminderReceiver().notifyMissed(ctx, t.optString("title", ""),
                             "${t.optString("dueDate")} ${t.optString("dueTime")}", t.optString("id", ""))
                         t.put("missedNotified", true)
                     }

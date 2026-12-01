@@ -283,10 +283,10 @@ class MainActivity : AppCompatActivity() {
     private fun dataGuard(): Boolean {
         if (!dataCorrupted) return false
         android.app.AlertDialog.Builder(this)
-            .setTitle(数据需要恢复)
-            .setMessage(本机数据读取失败，为防止覆盖原始副本，暂时不能修改任务。建议从备份导入或清除重建。)
-            .setPositiveButton(导入备份) { _, _ -> showBackupDialog() }
-            .setNegativeButton(取消, null).show()
+            .setTitle("数据需要恢复")
+            .setMessage("本机数据读取失败，为防止覆盖原始副本，暂时不能修改任务。建议从备份导入或清除重建。")
+            .setPositiveButton("导入备份") { _, _ -> showBackupDialog() }
+            .setNegativeButton("取消", null).show()
         return true
     }
 
